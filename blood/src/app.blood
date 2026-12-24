@@ -39,6 +39,8 @@ pub struct Origin {
     page: u64 = 0
 }
 
+pub fn Origin.name(o: Origin) -> str { if o.path.is_empty() { CLIPBOARD_NAME } else { name_of(o.path) } }
+
 /// What the window does after an event.
 @derive(Eq, Show)
 pub enum Effect {
@@ -54,9 +56,8 @@ pub enum Effect {
     AlwaysOnTop(bool)
     /// Answered by `.Open`.
     ChooseFiles
-    /// Answered by `.SaveTo`.
-    ChooseTarget { dir: str, name: str }
-    Save { origin: Origin, target: str }
+    /// Asks where to save it as PNG, with `dir` and `name` as a proposal.
+    SaveAs { origin: Origin, dir: str, name: str }
     CopyPicture(Origin)
     CopyText(str)
     /// Answered by `.Pasted`.
@@ -86,7 +87,6 @@ pub enum Event {
     Pasted { files: Vec<str>, text: str, has_picture: bool }
     /// A new name, or `.None` if the user thought better of it.
     Rename(Option<str>)
-    SaveTo(str)
     Say(str)
     /// The time of `State.wake` has come.
     Tick
@@ -215,7 +215,6 @@ pub fn State.handle(mut s: State, move event: Event) needs { World } {
         .DoubleClick => if s.shown.is_some() { s.viewport.toggle() }
         .Pasted { files, text, has_picture } => s.pasted(files, text, has_picture)
         .Rename(name) => s.renamed(name)
-        .SaveTo(target) => s.effects.push(.Save { origin: s.origin(), target })
         .Say(text) => s.notify(text)
         .Tick => s.tick()
     }

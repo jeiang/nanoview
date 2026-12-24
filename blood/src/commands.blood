@@ -95,7 +95,7 @@ pub fn State.perform(mut s: State, action: actions.Action) needs { World } {
         .Pause | .NextFrame | .Slower | .Faster => s.control_film(action)
         .NextPage => s.turn_page(true)
         .PreviousPage => s.turn_page(false)
-        .SaveFrame => if is_shown { s.effects.push(.ChooseTarget { dir: s.dir.clone(), name: s.target_name() }) }
+        .SaveFrame => if is_shown { s.effects.push(.SaveAs { origin: s.origin(), dir: s.dir.clone(), name: s.target_name() }) }
     }
 }
 

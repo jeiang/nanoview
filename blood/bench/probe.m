@@ -1,20 +1,24 @@
 // Loaded into nanoview with DYLD_INSERT_LIBRARIES, whichever build it is: hides its window, keeps it
 // from taking the focus, plays a script of keys, and records frames, memory, CPU and GPU time.
 //
-//   clang -fobjc-arc -dynamiclib -framework AppKit -framework QuartzCore -framework IOKit probe.m -o probe.dylib
+//   clang -fobjc-arc -dynamiclib -framework AppKit -framework QuartzCore -framework IOKit -framework ImageIO probe.m -o probe.dylib
 //
 // PROBE_OUT names the file for one JSON object per line. PROBE_SCRIPT holds steps separated by ';':
 //   settle:MS       wait until no frame came for MS milliseconds (at most 20 s)
 //   wait:MS         sleep
-//   key:CODE:N:MS   press virtual key CODE N times, MS apart after each one's frame
+//   key:CODE:N:MS:MODIFIERS  press virtual key CODE N times, MS apart after each one's frame, with
+//                   modifiers out of c (Command), s (Shift) and a (Option)
 //   scroll:N:MS     N precise scroll events, MS apart
 //   pinch:N:MS      N magnify events, MS apart
 //   mark:NAME       record memory, CPU and GPU time
+//   shot:FILE       write the window as it is composited to a PNG file, below the desktop so that nobody sees it
 //   quit
 // PROBE_FRAMES is "metal" or "layer": which kind of frame the app shows its picture with.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 #import <libproc.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
@@ -104,27 +108,52 @@ static NSWindow *target(void) {
     return nil;
 }
 
+static void shoot(NSString *path) {
+    NSWindow *w = target();
+    w.level = CGWindowLevelForKey(kCGDesktopWindowLevelKey) - 1;
+    w.alphaValue = 1;
+    [CATransaction flush];
+    // The headers hide it in favor of ScreenCaptureKit, which asks for permission even for one's own window.
+    typedef CGImageRef (*Capture)(CGRect, uint32_t, uint32_t, uint32_t);
+    Capture capture = (Capture)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    usleep(150000);
+    CGImageRef image = capture ? capture(CGRectNull, 1 << 3, (uint32_t)w.windowNumber, 1 << 0) : NULL;
+    if (image) {
+        CGImageDestinationRef to = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL);
+        CGImageDestinationAddImage(to, image, NULL);
+        CGImageDestinationFinalize(to);
+        CFRelease(to);
+        fprintf(out, "{\"event\":\"shot\",\"width\":%zu,\"height\":%zu}\n", CGImageGetWidth(image), CGImageGetHeight(image));
+        CGImageRelease(image);
+    } else fprintf(out, "{\"event\":\"shot\",\"failed\":true}\n");
+    w.alphaValue = 0;
+}
+
+/// What the key with a virtual key code types on a US keyboard.
 static NSString *characters(int code) {
-    unichar c = 0;
+    static const char ansi[] = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\rlj'k;\\,/nm.\t `\177\0\033";
+    unichar c = code < (int)sizeof ansi ? ansi[code] : 0;
     switch (code) {
         case 123: c = NSLeftArrowFunctionKey; break;
         case 124: c = NSRightArrowFunctionKey; break;
+        case 125: c = NSDownArrowFunctionKey; break;
+        case 126: c = NSUpArrowFunctionKey; break;
         case 115: c = NSHomeFunctionKey; break;
         case 119: c = NSEndFunctionKey; break;
-        case 24: c = '='; break;
-        case 29: c = '0'; break;
-        case 18: c = '1'; break;
-        case 15: c = 'r'; break;
-        case 34: c = 'i'; break;
-        case 40: c = 'k'; break;
+        case 117: c = NSDeleteFunctionKey; break;
+        case 96: c = NSF5FunctionKey; break;
+        case 120: c = NSF2FunctionKey; break;
     }
     return [NSString stringWithCharacters:&c length:1];
 }
 
-static void press(int code) {
+static void press(int code, const char *modifiers) {
     NSWindow *w = target();
     NSString *s = characters(code);
-    NSEventModifierFlags flags = code >= 115 ? NSEventModifierFlagFunction | NSEventModifierFlagNumericPad : 0;
+    NSEventModifierFlags flags = code >= 115 ? NSEventModifierFlagFunction : 0;
+    if (strchr(modifiers, 'c')) flags |= NSEventModifierFlagCommand;
+    if (strchr(modifiers, 's')) flags |= NSEventModifierFlagShift;
+    if (strchr(modifiers, 'a')) flags |= NSEventModifierFlagOption;
     for (NSNumber *type in @[ @(NSEventTypeKeyDown), @(NSEventTypeKeyUp) ]) {
         NSEvent *e = [NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:flags
                                      timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
@@ -173,13 +202,15 @@ static void play(NSArray<NSString *> *steps) {
             usleep(a * 1000);
         } else if ([verb isEqual:@"mark"]) {
             mark(p[1].UTF8String);
+        } else if ([verb isEqual:@"shot"]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{ shoot([step substringFromIndex:5]); });
         } else if ([verb isEqual:@"key"]) {
             for (int i = 0; i < b; i++) {
                 __block double sent;
                 unsigned long before = atomic_load(&frames);
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     sent = now();
-                    press(a);
+                    press(a, p.count > 4 ? p[4].UTF8String : "");
                 });
                 while (atomic_load(&frames) == before && now() - sent < 3) usleep(100);
                 fprintf(out, "{\"event\":\"key\",\"code\":%d,\"latency_ms\":%.2f}\n", a, (atomic_load(&frame_last) - sent) * 1e3);

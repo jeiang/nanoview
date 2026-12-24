@@ -1,0 +1,390 @@
+/// The Objective-C and C declarations that the window uses, and small helpers around them.
+///
+/// Nothing checks these against the headers. Objects are counted by hand: helpers answer autoreleased ones, and what is
+/// kept beyond the current event is retained.
+namespace mac
+
+/// Any object of Objective-C, CoreFoundation or GCD.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Id { priv raw: u64 }
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct Selector { priv raw: u64 }
+
+@derive(Copy, Eq)
+@repr(C) pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy, Eq)
+@repr(C) pub struct Size { pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+@derive(Copy, Eq)
+@repr(C) pub struct Rect { pub origin: Point, pub size: Size }
+
+/// `CGAffineTransform`.
+@derive(Copy, Eq)
+@repr(C) pub struct Transform { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy, Eq)
+@repr(C) pub struct Range { pub location: u64, pub length: u64 }
+
+pub extern service Runtime {
+    fn selector(name: std.ffi.CStr) -> Selector = "sel_registerName"
+    fn class(name: std.ffi.CStr) -> Id = "objc_getClass"
+    fn class_allocate(superclass: Id, name: std.ffi.CStr, extra_bytes: u64) -> Id = "objc_allocateClassPair"
+    fn class_register(class: Id) = "objc_registerClassPair"
+    fn method_add(class: Id, name: Selector, implementation: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn variable_add(class: Id, name: std.ffi.CStr, size: u64, alignment_log2: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn variable_get(object: Id, name: std.ffi.CStr, mut value: u64) -> u64 = "object_getInstanceVariable"
+    fn variable_set(object: Id, name: std.ffi.CStr, value: u64) -> u64 = "object_setInstanceVariable"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+}
+
+pub extern service Cocoa {
+    @objc_class("CALayer") fn ca_layer() -> Id
+    @objc_class("CATransaction") fn ca_transaction() -> Id
+    @objc_class("IOSurface") fn io_surface() -> Id
+    @objc_class("NSApplication") fn ns_application() -> Id
+    @objc_class("NSArray") fn ns_array() -> Id
+    @objc_class("NSBundle") fn ns_bundle() -> Id
+    @objc_class("NSColor") fn ns_color() -> Id
+    @objc_class("NSData") fn ns_data() -> Id
+    @objc_class("NSFileManager") fn ns_file_manager() -> Id
+    @objc_class("NSFont") fn ns_font() -> Id
+    @objc_class("NSMenu") fn ns_menu() -> Id
+    @objc_class("NSMenuItem") fn ns_menu_item() -> Id
+    @objc_class("NSMutableArray") fn ns_mutable_array() -> Id
+    @objc_class("NSMutableData") fn ns_mutable_data() -> Id
+    @objc_class("NSMutableDictionary") fn ns_mutable_dictionary() -> Id
+    @objc_class("NSNumber") fn ns_number() -> Id
+    @objc_class("NSObject") fn ns_object() -> Id
+    @objc_class("NSOpenPanel") fn ns_open_panel() -> Id
+    @objc_class("NSPasteboard") fn ns_pasteboard() -> Id
+    @objc_class("NSPasteboardItem") fn ns_pasteboard_item() -> Id
+    @objc_class("NSRunningApplication") fn ns_running_application() -> Id
+    @objc_class("NSScreen") fn ns_screen() -> Id
+    @objc_class("NSSavePanel") fn ns_save_panel() -> Id
+    @objc_class("NSString") fn ns_string() -> Id
+    @objc_class("NSTextField") fn ns_text_field() -> Id
+    @objc_class("NSURL") fn ns_url() -> Id
+    @objc_class("NSUserDefaults") fn ns_user_defaults() -> Id
+    @objc_class("NSView") fn ns_view() -> Id
+    @objc_class("NSWindow") fn ns_window() -> Id
+    @objc_class("NSWorkspace") fn ns_workspace() -> Id
+    @objc_class("NSWorkspaceOpenConfiguration") fn ns_workspace_open_configuration() -> Id
+    @objc_class("UTType") fn ut_type() -> Id
+
+    // Foundation.
+    @objc("alloc") fn alloc(class: Id) -> Id
+    @objc("init") fn init(object: Id) -> Id
+    @objc("retain") fn retain(object: Id) -> Id
+    @objc("release") fn release(object: Id)
+    @objc("autorelease") fn autorelease(object: Id) -> Id
+    @objc("performSelector:withObject:afterDelay:inModes:") fn perform_later(object: Id, selector: Selector, argument: Option<Id>, delay: f64, modes: Id)
+    @objc("cancelPreviousPerformRequestsWithTarget:selector:object:") fn perform_cancel(class: Id, target: Id, selector: Selector, argument: Option<Id>)
+    @objc("initWithBytes:length:encoding:") fn init_bytes(string: Id, @ptr bytes: [u8], length: u64, encoding: u64) -> Option<Id>
+    @objc("UTF8String") fn utf8(string: Id) -> Option<str>
+    @objc("numberWithInteger:") fn number_integer(class: Id, value: i64) -> Id
+    @objc("numberWithBool:") fn number_bool(class: Id, value: bool) -> Id
+    @objc("doubleValue") fn double_value(number: Id) -> f64
+    @objc("integerValue") fn integer_value(number: Id) -> i64
+    @objc("timeIntervalSince1970") fn seconds_since_1970(date: Id) -> f64
+    @objc("arrayWithObjects:count:") fn array_with_objects(class: Id, @ptr objects: [Id], count: u64) -> Id
+    @objc("array") fn array_new(class: Id) -> Id
+    @objc("addObject:") fn add_object(array: Id, object: Id)
+    @objc("count") fn count(collection: Id) -> u64
+    @objc("objectAtIndex:") fn object_at(array: Id, index: u64) -> Id
+    @objc("firstObject") fn first_object(array: Id) -> Option<Id>
+    @objc("dictionary") fn dictionary(class: Id) -> Id
+    @objc("setObject:forKey:") fn set_object(dictionary: Id, object: Id, key: Id)
+    @objc("objectForKey:") fn object_for_key(dictionary: Id, key: Id) -> Option<Id>
+    @objc("data") fn data_new(class: Id) -> Id
+    @objc("dataWithBytes:length:") fn data_with_bytes(class: Id, @ptr bytes: [u8], length: u64) -> Id
+    @objc("writeToFile:atomically:") fn write_to_file(data: Id, path: Id, atomically: bool) -> bool
+    @objc("fileURLWithPath:") fn file_url(class: Id, path: Id) -> Id
+    @objc("path") fn path(url: Id) -> Option<Id>
+    @objc("absoluteString") fn absolute_string(url: Id) -> Option<Id>
+    @objc("resourceValuesForKeys:error:") fn resource_values(url: Id, keys: Id, error: Option<Id>) -> Option<Id>
+    @objc("defaultManager") fn default_manager(class: Id) -> Id
+    @objc("trashItemAtURL:resultingItemURL:error:") fn trash_item(manager: Id, url: Id, mut result: u64, error: Option<Id>) -> bool
+    @objc("mainBundle") fn main_bundle(class: Id) -> Id
+    @objc("bundleURL") fn bundle_url(bundle: Id) -> Option<Id>
+    @objc("bundleIdentifier") fn bundle_identifier(bundle: Id) -> Option<Id>
+    @objc("standardUserDefaults") fn standard_user_defaults(class: Id) -> Id
+    @objc("registerDefaults:") fn register_defaults(defaults: Id, values: Id)
+
+    // IOSurface and Core Animation.
+    @objc("initWithProperties:") fn init_properties(surface: Id, properties: Id) -> Option<Id>
+    @objc("lockWithOptions:seed:") fn lock(surface: Id, options: u32, seed: u64) -> i32
+    @objc("unlockWithOptions:seed:") fn unlock(surface: Id, options: u32, seed: u64) -> i32
+    @objc("baseAddress") fn base_address(surface: Id) -> u64
+    @objc("bytesPerRow") fn bytes_per_row(surface: Id) -> i64
+    @objc("width") fn surface_width(surface: Id) -> i64
+    @objc("height") fn surface_height(surface: Id) -> i64
+    @objc("setPurgeable:oldState:") fn set_purgeable(surface: Id, state: u32, mut old_state: u32) -> i32
+    @objc("begin") fn begin(class: Id)
+    @objc("commit") fn commit(class: Id)
+    @objc("setDisableActions:") fn set_disable_actions(class: Id, value: bool)
+    @objc("addSublayer:") fn add_sublayer(layer: Id, sublayer: Id)
+    @objc("setGeometryFlipped:") fn set_geometry_flipped(layer: Id, value: bool)
+    @objc("setContents:") fn set_contents(layer: Id, contents: Option<Id>)
+    @objc("setPosition:") fn set_position(layer: Id, move position: Point)
+    @objc("setAffineTransform:") fn set_affine_transform(layer: Id, move transform: Transform)
+    @objc("setMagnificationFilter:") fn set_magnification_filter(layer: Id, filter: Id)
+    @objc("setMinificationFilter:") fn set_minification_filter(layer: Id, filter: Id)
+    @objc("setMasksToBounds:") fn set_masks_to_bounds(layer: Id, value: bool)
+    @objc("setCornerRadius:") fn set_corner_radius(layer: Id, radius: f64)
+    @objc("setBackgroundColor:") fn set_background_color(object: Id, color: Id)
+    @objc("setBounds:") fn set_bounds(layer: Id, move bounds: Rect)
+    @objc("setHidden:") fn set_hidden(object: Id, value: bool)
+    @objc("setFrame:") fn set_frame(object: Id, move frame: Rect)
+
+    // NSColor and NSFont.
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color_srgb(class: Id, red: f64, green: f64, blue: f64, alpha: f64) -> Id
+    @objc("whiteColor") fn color_white(class: Id) -> Id
+    @objc("secondaryLabelColor") fn color_secondary(class: Id) -> Id
+    @objc("CGColor") fn cg_color(color: Id) -> Id
+    @objc("systemFontOfSize:") fn system_font(class: Id, size: f64) -> Id
+
+    // NSView and NSTextField.
+    @objc("initWithFrame:") fn init_frame(view: Id, move frame: Rect) -> Id
+    @objc("bounds") fn bounds(view: Id) -> Rect
+    @objc("frame") fn frame(object: Id) -> Rect
+    @objc("window") fn window(view: Id) -> Option<Id>
+    @objc("setLayer:") fn set_layer(view: Id, layer: Id)
+    @objc("layer") fn layer(view: Id) -> Id
+    @objc("setWantsLayer:") fn set_wants_layer(view: Id, value: bool)
+    @objc("setAutoresizingMask:") fn set_autoresizing_mask(view: Id, mask: u64)
+    @objc("addSubview:") fn add_subview(view: Id, subview: Id)
+    @objc("removeFromSuperview") fn remove_from_superview(view: Id)
+    @objc("registerForDraggedTypes:") fn register_for_dragged_types(view: Id, types: Id)
+    @objc("convertPoint:fromView:") fn convert_point(view: Id, move point: Point, from_view: Option<Id>) -> Point
+    @objc("setAccessibilityElement:") fn set_accessibility_element(view: Id, value: bool)
+    @objc("setAccessibilityRole:") fn set_accessibility_role(view: Id, role: Id)
+    @objc("setAccessibilityLabel:") fn set_accessibility_label(view: Id, label: Id)
+    @objc("labelWithString:") fn label(class: Id, text: Id) -> Id
+    @objc("textFieldWithString:") fn text_field(class: Id, text: Id) -> Id
+    @objc("setStringValue:") fn set_string_value(field: Id, text: Id)
+    @objc("stringValue") fn string_value(field: Id) -> Id
+    @objc("setTextColor:") fn set_text_color(field: Id, color: Id)
+    @objc("setFont:") fn set_font(field: Id, font: Id)
+    @objc("setAlignment:") fn set_alignment(field: Id, alignment: i64)
+    @objc("setLineBreakMode:") fn set_line_break_mode(field: Id, mode: u64)
+    @objc("sizeToFit") fn size_to_fit(view: Id)
+    @objc("currentEditor") fn current_editor(field: Id) -> Option<Id>
+    @objc("setSelectedRange:") fn set_selected_range(editor: Id, move range: Range)
+
+    // NSWindow.
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(window: Id, move content: Rect, style_mask: u64, backing: u64, defer_creation: bool) -> Id
+    @objc("setTitlebarAppearsTransparent:") fn set_titlebar_transparent(window: Id, value: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(window: Id, visibility: i64)
+    @objc("setTitle:") fn set_title(object: Id, title: Id)
+    @objc("setContentView:") fn set_content_view(window: Id, view: Id)
+    @objc("contentLayoutRect") fn content_layout_rect(window: Id) -> Rect
+    @objc("setContentMinSize:") fn set_content_min_size(window: Id, move size: Size)
+    @objc("frameRectForContentRect:") fn frame_for_content(window: Id, move content: Rect) -> Rect
+    @objc("setFrame:display:") fn set_window_frame(window: Id, move frame: Rect, display: bool)
+    @objc("setTabbingMode:") fn set_tabbing_mode(window: Id, mode: i64)
+    @objc("setLevel:") fn set_level(window: Id, level: i64)
+    @objc("center") fn center(window: Id)
+    @objc("makeKeyAndOrderFront:") fn make_key_and_order_front(window: Id, sender: Option<Id>)
+    @objc("makeFirstResponder:") fn make_first_responder(window: Id, responder: Id) -> bool
+    @objc("toggleFullScreen:") fn toggle_full_screen(window: Id, sender: Option<Id>)
+    @objc("styleMask") fn style_mask(window: Id) -> u64
+    @objc("backingScaleFactor") fn backing_scale_factor(window: Id) -> f64
+    @objc("screen") fn screen(window: Id) -> Option<Id>
+    @objc("mainScreen") fn main_screen(class: Id) -> Option<Id>
+    @objc("visibleFrame") fn visible_frame(screen: Id) -> Rect
+
+    // NSEvent.
+    @objc("locationInWindow") fn location_in_window(event: Id) -> Point
+    @objc("modifierFlags") fn modifier_flags(event: Id) -> u64
+    @objc("charactersByApplyingModifiers:") fn characters_with(event: Id, modifiers: u64) -> Option<Id>
+    @objc("clickCount") fn click_count(event: Id) -> i64
+    @objc("buttonNumber") fn button_number(event: Id) -> i64
+    @objc("hasPreciseScrollingDeltas") fn is_scroll_precise(event: Id) -> bool
+    @objc("scrollingDeltaX") fn scrolling_delta_x(event: Id) -> f64
+    @objc("scrollingDeltaY") fn scrolling_delta_y(event: Id) -> f64
+    @objc("magnification") fn magnification(event: Id) -> f64
+
+    // NSMenu.
+    @objc("initWithTitle:") fn init_title(menu: Id, title: Id) -> Id
+    @objc("initWithTitle:action:keyEquivalent:") fn init_menu_item(item: Id, title: Id, action: Option<Selector>, key: Id) -> Id
+    @objc("addItem:") fn add_item(menu: Id, item: Id)
+    @objc("removeAllItems") fn remove_all_items(menu: Id)
+    @objc("numberOfItems") fn number_of_items(menu: Id) -> i64
+    @objc("itemAtIndex:") fn item_at(menu: Id, index: i64) -> Id
+    @objc("isSeparatorItem") fn is_separator(item: Id) -> bool
+    @objc("separatorItem") fn separator_item(class: Id) -> Id
+    @objc("setSubmenu:") fn set_submenu(item: Id, menu: Id)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_modifiers(item: Id, modifiers: u64)
+    @objc("setTag:") fn set_tag(item: Id, tag: i64)
+    @objc("tag") fn tag(item: Id) -> i64
+    @objc("setState:") fn set_state(item: Id, state: i64)
+    @objc("setTarget:") fn set_target(item: Id, target: Id)
+    @objc("setKeyEquivalent:") fn set_key_equivalent(item: Id, key: Id)
+    @objc("action") fn action(item: Id) -> Option<Selector>
+
+    // NSApplication, NSWorkspace, NSRunningApplication.
+    @objc("sharedApplication") fn shared_application(class: Id) -> Id
+    @objc("setActivationPolicy:") fn set_activation_policy(app: Id, policy: i64) -> bool
+    @objc("setDelegate:") fn set_delegate(object: Id, delegate: Option<Id>)
+    @objc("setMainMenu:") fn set_main_menu(app: Id, menu: Id)
+    @objc("setWindowsMenu:") fn set_windows_menu(app: Id, menu: Id)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Id, ignoring_others: bool)
+    @objc("run") fn run(app: Id)
+    @objc("isRunning") fn is_running(app: Id) -> bool
+    @objc("sharedWorkspace") fn shared_workspace(class: Id) -> Id
+    @objc("activateFileViewerSelectingURLs:") fn show_in_finder(workspace: Id, urls: Id)
+    @objc("configuration") fn configuration(class: Id) -> Id
+    @objc("setCreatesNewApplicationInstance:") fn set_creates_new_instance(configuration: Id, value: bool)
+    @objc("openURLs:withApplicationAtURL:configuration:completionHandler:") fn open_urls(workspace: Id, urls: Id, application: Id, configuration: Id, handler: Option<Id>)
+    @objc("openURLs:withAppBundleIdentifier:options:additionalEventParamDescriptor:launchIdentifiers:") fn open_urls_with(workspace: Id, urls: Id, identifier: Id, options: u64, descriptor: Option<Id>, launched: Option<Id>) -> bool
+    @objc("runningApplicationsWithBundleIdentifier:") fn running_applications(class: Id, identifier: Id) -> Id
+    @objc("currentApplication") fn current_application(class: Id) -> Id
+    @objc("isEqual:") fn is_equal(object: Id, other: Id) -> bool
+    @objc("activateWithOptions:") fn activate_with(application: Id, options: u64) -> bool
+
+    // Panels and the pasteboard.
+    @objc("openPanel") fn open_panel(class: Id) -> Id
+    @objc("savePanel") fn save_panel(class: Id) -> Id
+    @objc("setAllowsMultipleSelection:") fn set_allows_multiple_selection(panel: Id, value: bool)
+    @objc("setCanChooseDirectories:") fn set_can_choose_directories(panel: Id, value: bool)
+    @objc("setAllowedContentTypes:") fn set_allowed_content_types(panel: Id, types: Id)
+    @objc("setNameFieldStringValue:") fn set_name_field(panel: Id, name: Id)
+    @objc("setDirectoryURL:") fn set_directory_url(panel: Id, url: Id)
+    @objc("runModal") fn run_modal(panel: Id) -> i64
+    @objc("URLs") fn urls(panel: Id) -> Id
+    @objc("URL") fn url(panel: Id) -> Option<Id>
+    @objc("typeWithFilenameExtension:") fn type_for_extension(class: Id, extension: Id) -> Option<Id>
+    @objc("typeWithIdentifier:") fn type_with_identifier(class: Id, identifier: Id) -> Option<Id>
+    @objc("generalPasteboard") fn general_pasteboard(class: Id) -> Id
+    @objc("draggingPasteboard") fn dragging_pasteboard(info: Id) -> Id
+    @objc("clearContents") fn clear_contents(pasteboard: Id) -> i64
+    @objc("writeObjects:") fn write_objects(pasteboard: Id, objects: Id) -> bool
+    @objc("readObjectsForClasses:options:") fn read_objects(pasteboard: Id, classes: Id, options: Id) -> Option<Id>
+    @objc("stringForType:") fn string_for_type(pasteboard: Id, type_name: Id) -> Option<Id>
+    @objc("dataForType:") fn data_for_type(pasteboard: Id, type_name: Id) -> Option<Id>
+    @objc("setData:forType:") fn set_data(item: Id, data: Id, type_name: Id) -> bool
+    @objc("setString:forType:") fn set_string(item: Id, text: Id, type_name: Id) -> bool
+}
+
+/// Constants of the frameworks. `read` gives the object.
+pub extern service Constants {
+    @c_symbol("kCGImageSourceCreateThumbnailFromImageAlways") fn thumbnail_always() -> std.ffi.Ptr<Id>
+    @c_symbol("kCGImageSourceThumbnailMaxPixelSize") fn thumbnail_size() -> std.ffi.Ptr<Id>
+    @c_symbol("kCGImageSourceCreateThumbnailWithTransform") fn thumbnail_transform() -> std.ffi.Ptr<Id>
+    @c_symbol("kCGImageSourceShouldCache") fn should_cache() -> std.ffi.Ptr<Id>
+    @c_symbol("kCGColorSpaceSRGB") fn srgb() -> std.ffi.Ptr<Id>
+    @c_symbol("kIOSurfaceWidth") fn surface_width() -> std.ffi.Ptr<Id>
+    @c_symbol("kIOSurfaceHeight") fn surface_height() -> std.ffi.Ptr<Id>
+    @c_symbol("kIOSurfaceBytesPerElement") fn surface_bytes_per_element() -> std.ffi.Ptr<Id>
+    @c_symbol("kIOSurfacePixelFormat") fn surface_pixel_format() -> std.ffi.Ptr<Id>
+    @c_symbol("NSRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<Id>
+    @c_symbol("NSPasteboardTypeFileURL") fn file_url_type() -> std.ffi.Ptr<Id>
+    @c_symbol("NSPasteboardTypeString") fn string_type() -> std.ffi.Ptr<Id>
+    @c_symbol("NSPasteboardTypePNG") fn png_type() -> std.ffi.Ptr<Id>
+    @c_symbol("NSPasteboardTypeTIFF") fn tiff_type() -> std.ffi.Ptr<Id>
+    @c_symbol("NSPasteboardURLReadingFileURLsOnlyKey") fn file_urls_only() -> std.ffi.Ptr<Id>
+    /// Its address is the queue of the main thread.
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<Id>
+}
+
+pub extern service C {
+    fn image_source_url(url: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithURL"
+    fn image_source_data(data: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithData"
+    fn image_count(source: Id) -> u64 = "CGImageSourceGetCount"
+    fn image_type(source: Id) -> Option<Id> = "CGImageSourceGetType"
+    fn image_properties(source: Id, index: u64, options: Option<Id>) -> Option<Id> = "CGImageSourceCopyPropertiesAtIndex"
+    fn file_properties(source: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCopyProperties"
+    fn image_thumbnail(source: Id, index: u64, options: Id) -> Option<Id> = "CGImageSourceCreateThumbnailAtIndex"
+    fn image_at(source: Id, index: u64, options: Id) -> Option<Id> = "CGImageSourceCreateImageAtIndex"
+    fn image_destination(data: Id, type_name: Id, count: u64, options: Option<Id>) -> Option<Id> = "CGImageDestinationCreateWithData"
+    fn destination_add(destination: Id, image: Id, properties: Option<Id>) = "CGImageDestinationAddImage"
+    fn destination_finish(destination: Id) -> bool = "CGImageDestinationFinalize"
+    fn color_space(name: Id) -> Id = "CGColorSpaceCreateWithName"
+    fn color_space_properties(space: Id) -> Option<Id> = "CGColorSpaceCopyPropertyList"
+    fn surface_set_value(surface: Id, key: Id, value: Id) = "IOSurfaceSetValue"
+    fn bitmap_context(data: u64, width: u64, height: u64, bits: u64, row: u64, space: Id, info: u32) -> Option<Id> = "CGBitmapContextCreate"
+    fn context_image(context: Id) -> Option<Id> = "CGBitmapContextCreateImage"
+    fn draw_image(context: Id, move rect: Rect, image: Id) = "CGContextDrawImage"
+    fn set_blend_mode(context: Id, mode: i32) = "CGContextSetBlendMode"
+    fn set_interpolation_quality(context: Id, quality: i32) = "CGContextSetInterpolationQuality"
+    fn retain(object: Id) -> Id = "CFRetain"
+    fn release(object: Id) = "CFRelease"
+    fn main_display() -> u32 = "CGMainDisplayID"
+    fn display_mode(display: u32) -> Option<Id> = "CGDisplayCopyDisplayMode"
+    fn mode_width(mode: Id) -> u64 = "CGDisplayModeGetWidth"
+    fn mode_height(mode: Id) -> u64 = "CGDisplayModeGetHeight"
+    fn mode_pixel_width(mode: Id) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn global_queue(quality: i64, flags: u64) -> Id = "dispatch_get_global_queue"
+    fn async(queue: Id, context: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    fn rename_with(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+}
+
+pub bundle Mac = { Runtime, Cocoa, Constants, C, Threads, Callbacks }
+
+/// What it takes to handle an event, and what a callback provides for that beside `std.Unsafe`.
+pub bundle Desktop = { Mac, app.World }
+pub bundle Live = { Mac, SystemSurfaces, Finder, std.sys.SystemFs, std.sys.Clock.Live }
+
+/// `[[class alloc] init]`, autoreleased.
+priv fn new(class: Id) -> Id needs { Cocoa } { Cocoa.autorelease(Cocoa.init(Cocoa.alloc(class))) }
+
+/// An autoreleased `NSString`.
+priv fn string(bytes: [u8]) -> Id needs { Cocoa } {
+    let utf8_encoding: u64 = 4
+    let .Some(made) = Cocoa.init_bytes(Cocoa.alloc(Cocoa.ns_string()), bytes, bytes.len(), utf8_encoding) else { return new(Cocoa.ns_string()) }
+    Cocoa.autorelease(made)
+}
+
+priv fn text_of(string: Id) -> str needs { Cocoa } { Cocoa.utf8(string) ?? "" }
+
+priv fn number(value: i64) -> Id needs { Cocoa } { Cocoa.number_integer(Cocoa.ns_number(), value) }
+
+priv fn yes() -> Id needs { Cocoa } { Cocoa.number_bool(Cocoa.ns_number(), true) }
+
+priv fn array(objects: [Id]) -> Id needs { Cocoa } { Cocoa.array_with_objects(Cocoa.ns_array(), objects, objects.len()) }
+
+priv fn dictionary(pairs: [(Id, Id)]) -> Id needs { Cocoa } {
+    let made = Cocoa.dictionary(Cocoa.ns_mutable_dictionary())
+    for (key, value) in pairs { Cocoa.set_object(made, value, key) }
+    made
+}
+
+priv fn url_of(path: str) -> Id needs { Cocoa } { Cocoa.file_url(Cocoa.ns_url(), string(path)) }
+
+priv fn urls_of(paths: [str]) -> Id needs { Cocoa } {
+    let urls = Cocoa.array_new(Cocoa.ns_mutable_array())
+    for path in paths { Cocoa.add_object(urls, url_of(path)) }
+    urls
+}
+
+/// The paths of an array of file URLs.
+priv fn paths_of(urls: Id) -> Vec<str> needs { Cocoa } {
+    let paths: Vec<str> = []
+    for i in 0..Cocoa.count(urls) { if Cocoa.path(Cocoa.object_at(urls, i)) is .Some(path) { paths.push(text_of(path)) } }
+    paths
+}
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect { Rect { origin: Point { x, y }, size: Size { width, height } } }
+
+@derive(Copy)
+priv struct Method { name: std.ffi.CStr, types: std.ffi.CStr, implementation: u64 }
+
+/// Defines a class whose instances have one variable, for `payload_of`.
+priv fn class_define(name: std.ffi.CStr, superclass: Id, methods: [Method]) -> Id needs { Runtime } {
+    let class = Runtime.class_allocate(superclass, name, 0)
+    for method in methods { let _ = Runtime.method_add(class, Runtime.selector(method.name), method.implementation, method.types) }
+    let _ = Runtime.variable_add(class, c"nanoview_payload", 8, 3, c"^v")
+    Runtime.class_register(class)
+    class
+}
+
+priv fn payload_set(object: Id, payload: u64) needs { Runtime } { let _ = Runtime.variable_set(object, c"nanoview_payload", payload) }
+
+priv fn payload_of(object: Id) -> u64 needs { Runtime } {
+    let payload: u64 = 0
+    let _ = Runtime.variable_get(object, c"nanoview_payload", mut payload)
+    payload
+}

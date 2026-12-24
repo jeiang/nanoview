@@ -1,0 +1,228 @@
+/// What AppKit calls.
+namespace mac
+
+pub extern service Callbacks {
+    @c_symbol("nanoview_yes") fn yes() -> std.ffi.CFn<fn(Id, Selector, Option<Id>) -> bool>
+    @c_symbol("nanoview_launched") fn launched() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_open_urls") fn open_urls() -> std.ffi.CFn<fn(Id, Selector, Option<Id>, Id)>
+    @c_symbol("nanoview_tick") fn tick() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_show") fn show() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_resized") fn resized() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_key_down") fn key_down() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_key_equivalent") fn key_equivalent() -> std.ffi.CFn<fn(Id, Selector, Id) -> bool>
+    @c_symbol("nanoview_scroll") fn scroll() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_magnify") fn magnify() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_mouse_down") fn mouse_down() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_mouse_dragged") fn mouse_dragged() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_other_mouse_down") fn other_mouse_down() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_menu_for_event") fn menu_for_event() -> std.ffi.CFn<fn(Id, Selector, Id) -> Id>
+    @c_symbol("nanoview_drag_entered") fn drag_entered() -> std.ffi.CFn<fn(Id, Selector, Id) -> u64>
+    @c_symbol("nanoview_drag_perform") fn drag_perform() -> std.ffi.CFn<fn(Id, Selector, Id) -> bool>
+    @c_symbol("nanoview_field_command") fn field_command() -> std.ffi.CFn<fn(Id, Selector, Id, Id, Selector) -> bool>
+    @c_symbol("nanoview_field_ended") fn field_ended() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_perform") fn perform() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_open_recent") fn open_recent() -> std.ffi.CFn<fn(Id, Selector, Id)>
+    @c_symbol("nanoview_clear_recent") fn clear_recent() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
+    @c_symbol("nanoview_validate") fn validate() -> std.ffi.CFn<fn(Id, Selector, Id) -> bool>
+    @c_symbol("nanoview_menu_update") fn menu_update() -> std.ffi.CFn<fn(Id, Selector, Id)>
+}
+
+priv fn view_class() -> Id needs { Runtime, Cocoa, Callbacks } {
+    let action = c"v@:@"
+    let question = c"B@:@"
+    let plain_question = c"B@:"
+    class_define(c"NanoviewView", Cocoa.ns_view(), [
+        // NSView.
+        Method { name: c"isFlipped", types: plain_question, implementation: Callbacks.yes().raw() }
+        Method { name: c"acceptsFirstResponder", types: plain_question, implementation: Callbacks.yes().raw() }
+        Method { name: c"keyDown:", types: action, implementation: Callbacks.key_down().raw() }
+        Method { name: c"performKeyEquivalent:", types: question, implementation: Callbacks.key_equivalent().raw() }
+        Method { name: c"scrollWheel:", types: action, implementation: Callbacks.scroll().raw() }
+        Method { name: c"magnifyWithEvent:", types: action, implementation: Callbacks.magnify().raw() }
+        Method { name: c"mouseDown:", types: action, implementation: Callbacks.mouse_down().raw() }
+        Method { name: c"mouseDragged:", types: action, implementation: Callbacks.mouse_dragged().raw() }
+        Method { name: c"otherMouseDown:", types: action, implementation: Callbacks.other_mouse_down().raw() }
+        Method { name: c"menuForEvent:", types: c"@@:@", implementation: Callbacks.menu_for_event().raw() }
+        Method { name: c"draggingEntered:", types: c"Q@:@", implementation: Callbacks.drag_entered().raw() }
+        Method { name: c"performDragOperation:", types: question, implementation: Callbacks.drag_perform().raw() }
+        // The delegate of the app and the window.
+        Method { name: c"applicationDidFinishLaunching:", types: action, implementation: Callbacks.launched().raw() }
+        Method { name: c"application:openURLs:", types: c"v@:@@", implementation: Callbacks.open_urls().raw() }
+        Method { name: c"applicationShouldTerminateAfterLastWindowClosed:", types: question, implementation: Callbacks.yes().raw() }
+        Method { name: c"applicationSupportsSecureRestorableState:", types: question, implementation: Callbacks.yes().raw() }
+        Method { name: c"windowDidResize:", types: action, implementation: Callbacks.resized().raw() }
+        Method { name: c"windowDidChangeScreen:", types: action, implementation: Callbacks.resized().raw() }
+        Method { name: c"windowDidChangeBackingProperties:", types: action, implementation: Callbacks.resized().raw() }
+        Method { name: c"windowDidEnterFullScreen:", types: action, implementation: Callbacks.resized().raw() }
+        Method { name: c"windowDidExitFullScreen:", types: action, implementation: Callbacks.resized().raw() }
+        // The delegate of the name field.
+        Method { name: c"control:textView:doCommandBySelector:", types: c"B@:@@:", implementation: Callbacks.field_command().raw() }
+        Method { name: c"controlTextDidEndEditing:", types: action, implementation: Callbacks.field_ended().raw() }
+        // Menus.
+        Method { name: c"nanoviewPerform:", types: action, implementation: Callbacks.perform().raw() }
+        Method { name: c"nanoviewOpenRecent:", types: action, implementation: Callbacks.open_recent().raw() }
+        Method { name: c"nanoviewClearRecent:", types: action, implementation: Callbacks.clear_recent().raw() }
+        Method { name: c"validateMenuItem:", types: question, implementation: Callbacks.validate().raw() }
+        Method { name: c"menuNeedsUpdate:", types: action, implementation: Callbacks.menu_update().raw() }
+        // Timers.
+        Method { name: c"nanoviewTick:", types: action, implementation: Callbacks.tick().raw() }
+        Method { name: c"nanoviewShow:", types: action, implementation: Callbacks.show().raw() }
+    ])
+}
+
+@c_fn("nanoview_yes")
+pub fn answer_yes(_view: Id, _cmd: Selector, _sender: Option<Id>) -> bool { true }
+
+/// How long a window without its picture stays hidden.
+priv const PATIENCE_SECONDS: f64 = 0.25
+
+@c_fn("nanoview_launched")
+pub fn launched(view: Id, _cmd: Selector, _notification: Option<Id>) {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        Cocoa.activate(Cocoa.shared_application(Cocoa.ns_application()), true)
+        if w.measure() is .Some(window) { w.send(.Resized(window)) }
+        if !w.ui().is_visible { Cocoa.perform_later(view, Runtime.selector(c"nanoviewShow:"), .None, PATIENCE_SECONDS, array([Constants.common_modes().read()])) }
+    }
+}
+
+@c_fn("nanoview_show")
+pub fn show(view: Id, _cmd: Selector, _sender: Option<Id>) { provide { Runtime, Cocoa } { window_of(view).show() } }
+
+@c_fn("nanoview_open_urls")
+pub fn open_urls(view: Id, _cmd: Selector, _application: Option<Id>, urls: Id) { provide { Live, std.Unsafe } { window_of(view).send(.Deliver(paths_of(urls))) } }
+
+@c_fn("nanoview_tick")
+pub fn tick(view: Id, _cmd: Selector, _sender: Option<Id>) {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        w.change { mut ui => ui.wake = .None }
+        w.send(.Tick)
+    }
+}
+
+@c_fn("nanoview_resized")
+pub fn resized(view: Id, _cmd: Selector, _notification: Option<Id>) {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        if w.measure() is .Some(window) { w.send(.Resized(window)) }
+    }
+}
+
+// Keys and the pointer.
+
+/// The key of an event as the key table has it: the character without modifiers.
+priv fn key_of(event: Id) -> Option<actions.Shortcut> needs { Cocoa } {
+    let typed = text_of(Cocoa.characters_with(event, 0)?)
+    let flags = Cocoa.modifier_flags(event)
+    let lower = std.text.ascii_lower_str(typed)
+    let characters = lower.chars()
+    let typed_key = characters.next()?
+    // The enter key of the number pad, and Tab with Shift.
+    let key: u32 = match typed_key { 0x03 => actions.ENTER, 0x19 => actions.TAB, _ => typed_key }
+    .Some(actions.Shortcut { key, shift: flags & (1 << 17) != 0, ctrl: flags & (1 << 18) != 0, alt: flags & (1 << 19) != 0, cmd: flags & (1 << 20) != 0 })
+}
+
+@c_fn("nanoview_key_down")
+pub fn key_down(view: Id, _cmd: Selector, event: Id) { provide { Live, std.Unsafe } { if key_of(event) is .Some(key) { window_of(view).send(.Press(key)) } } }
+
+/// AppKit asks here before it looks for the key in the menu, where it is only shown. While a name is typed, the Edit menu
+/// has its keys.
+@c_fn("nanoview_key_equivalent")
+pub fn key_equivalent(view: Id, _cmd: Selector, event: Id) -> bool {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        let .Some(key) = key_of(event) else { return false }
+        if w.ui().field.is_some() || !w.read({ state => state.keys.action(key).is_some() }) { return false }
+        w.send(.Press(key))
+        true
+    }
+}
+
+priv fn place_of(view: Id, event: Id) -> Point needs { Cocoa } { Cocoa.convert_point(view, Cocoa.location_in_window(event), .None) }
+
+@c_fn("nanoview_scroll")
+pub fn scroll(view: Id, _cmd: Selector, event: Id) {
+    provide { Live, std.Unsafe } {
+        let x = Cocoa.scrolling_delta_x(event)
+        let y = Cocoa.scrolling_delta_y(event)
+        if Cocoa.is_scroll_precise(event) { return window_of(view).send(.Pan { x, y }) }
+        let at = place_of(view, event)
+        // One step for an event, whatever its unit.
+        if y != 0.0 { window_of(view).send(.Wheel { up: y > 0.0, x: at.x, y: at.y }) }
+    }
+}
+
+@c_fn("nanoview_magnify")
+pub fn magnify(view: Id, _cmd: Selector, event: Id) {
+    provide { Live, std.Unsafe } {
+        let at = place_of(view, event)
+        window_of(view).send(.Pinch { factor: 1.0 + Cocoa.magnification(event), x: at.x, y: at.y })
+    }
+}
+
+@c_fn("nanoview_mouse_down")
+pub fn mouse_down(view: Id, _cmd: Selector, event: Id) {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        // A click beside the name field ends it.
+        if w.ui().window is .Some(window) { let _ = Cocoa.make_first_responder(window, view) }
+        let at = place_of(view, event)
+        w.change { mut ui => ui.dragged_from = .Some(at) }
+        if Cocoa.click_count(event) == 2 { w.send(.DoubleClick) }
+    }
+}
+
+@c_fn("nanoview_mouse_dragged")
+pub fn mouse_dragged(view: Id, _cmd: Selector, event: Id) {
+    provide { Live, std.Unsafe } {
+        let w = window_of(view)
+        let .Some(from) = w.ui().dragged_from else { return }
+        let to = place_of(view, event)
+        w.change { mut ui => ui.dragged_from = .Some(to) }
+        w.send(.Pan { x: to.x - from.x, y: to.y - from.y })
+    }
+}
+
+@c_fn("nanoview_other_mouse_down")
+pub fn other_mouse_down(view: Id, _cmd: Selector, event: Id) {
+    provide { Live, std.Unsafe } {
+        match Cocoa.button_number(event) {
+            3 => window_of(view).send(.Perform(.Previous))
+            4 => window_of(view).send(.Perform(.Next))
+            _ => {}
+        }
+    }
+}
+
+// Files dropped on the window.
+
+@c_fn("nanoview_drag_entered")
+pub fn drag_entered(_view: Id, _cmd: Selector, info: Id) -> u64 {
+    let copies: u64 = 1
+    provide { Cocoa, Constants, std.Unsafe } { if file_urls(Cocoa.dragging_pasteboard(info)).is_empty() { 0 } else { copies } }
+}
+
+@c_fn("nanoview_drag_perform")
+pub fn drag_perform(view: Id, _cmd: Selector, info: Id) -> bool {
+    provide { Live, std.Unsafe } {
+        Cocoa.activate(Cocoa.shared_application(Cocoa.ns_application()), true)
+        window_of(view).send(.Open(file_urls(Cocoa.dragging_pasteboard(info))))
+    }
+    true
+}
+
+// The name field.
+
+@c_fn("nanoview_field_command")
+pub fn field_command(view: Id, _cmd: Selector, field: Id, _editor: Id, command: Selector) -> bool {
+    provide { Live, std.Unsafe } {
+        let is_enter = command == Runtime.selector(c"insertNewline:")
+        if !is_enter && command != Runtime.selector(c"cancelOperation:") { return false }
+        window_of(view).send(.Rename(if is_enter { .Some(text_of(Cocoa.string_value(field))) } else { .None }))
+        true
+    }
+}
+
+@c_fn("nanoview_field_ended")
+pub fn field_ended(view: Id, _cmd: Selector, _notification: Option<Id>) { provide { Live, std.Unsafe } { window_of(view).send(.Rename(.None)) } }

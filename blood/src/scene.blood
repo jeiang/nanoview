@@ -44,10 +44,20 @@ pub fn State.scene(s: State) -> Scene needs { std.sys.Clock } {
         hint: if s.status == .Empty { HINT } else if s.status == .Failed { "Cannot show ${s.name()}" } else { "" }
         message: s.message.clone()
         info: if is_shown && s.info_shown { s.info() } else { [] }
-        details: if is_shown && s.details_shown && s.shown is .Some(shown) {
-            if shown.picture.about.details.is_empty() { ["No EXIF data"] } else { shown.picture.about.details.split("\n") }
-        } else { [] }
+        details: if is_shown && s.details_shown { s.details() } else { [] }
     }
+}
+
+priv const DETAILS_LINE: f64 = 15.0
+/// What the title bar, the message and the info lines take of the window's height.
+priv const DETAILS_MARGINS: f64 = 148.0
+
+/// The lines about how the picture was taken that fit whole above the other text.
+priv fn State.details(s: State) -> Vec<str> {
+    let .Some(shown) = s.shown else { return [] }
+    let lines = shown.picture.about.details.split("\n")
+    lines.truncate(((s.window.height - DETAILS_MARGINS) / DETAILS_LINE).max(0.0).to_u64())
+    lines
 }
 
 priv const CHECKER_MIN: f64 = 16.0
@@ -68,7 +78,7 @@ priv fn State.placement(s: State) -> Option<Placement> {
 }
 
 /// The file's name, or what stands for one.
-pub fn State.name(s: State) -> str { if s.path.is_empty() { CLIPBOARD_NAME } else { name_of(s.path) } }
+pub fn State.name(s: State) -> str { s.origin().name() }
 
 priv fn State.place_in_folder(s: State) -> Option<str> {
     let .Some(index) = s.index else { return .None }
@@ -97,7 +107,7 @@ priv fn State.info(s: State) -> Vec<str> needs { std.sys.Clock } {
         line.push(" · frame ${s.film.frame + 1}/${s.film.count()}")
         if !s.film.playing && !s.film.finished { line.push(", paused") }
     }
-    [line, details.file_line(about.format, about.bytes, about.changed)]
+    if s.path.is_empty() { [line] } else { [line, details.file_line(about.format, about.bytes, about.changed)] }
 }
 
 // Menus.

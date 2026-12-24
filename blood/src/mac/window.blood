@@ -1,0 +1,521 @@
+/// The window. One object is its view, and the delegate of the app, the window, the menus and the name field.
+///
+/// Every callback turns what AppKit says into an event for the state, and `send` then carries out the effects and shows
+/// the scene. AppKit calls back in the middle of many messages, so nothing is sent to it while the state is claimed.
+namespace mac
+
+/// The size of an empty window.
+priv const WIDTH: f64 = 800.0
+priv const HEIGHT: f64 = 600.0
+
+/// What the window keeps, in a box whose handle the view has.
+priv struct Kept {
+    /// The box with the `app.State`.
+    state: u64
+    ui: Ui
+    /// What is on screen.
+    scene: app.Scene
+}
+
+/// The objects of the window. Those that are `.None` do not exist yet.
+@derive(Copy)
+priv struct Ui {
+    window: Option<Id> = .None
+    view: Option<Id> = .None
+    /// The layer of the picture, and the checkerboard with the layer that cuts it to the picture.
+    picture: Option<Id> = .None
+    checkers: Option<Id> = .None
+    squares: Option<Id> = .None
+    message: Option<Label> = .None
+    info: Option<Label> = .None
+    details: Option<Label> = .None
+    hint: Option<Label> = .None
+    field: Option<Id> = .None
+    /// The `CGImageSource` of the animation.
+    film: Option<Id> = .None
+    /// The data of the picture that was on the clipboard.
+    pasted: Option<Id> = .None
+    dragged_from: Option<Point> = .None
+    wake: Option<u64> = .None
+    is_visible: bool = false
+}
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct Window { priv raw: u64 }
+
+pub fn Window.new(move state: app.State) -> Window needs { app.World } {
+    let scene = state.scene()
+    let state_box: u64 = match std.hot.try_box_new(state) {
+        .Ok(raw) => raw
+        .Err(state) => {
+            state.close()
+            0
+        }
+    }
+    Window { raw: std.hot.box_new(Kept { state: state_box, ui: Ui {}, scene }) }
+}
+
+/// The window of the view that a callback is about.
+priv fn window_of(view: Id) -> Window needs { Runtime } { Window { raw: payload_of(view) } }
+
+pub fn Window.ui(w: Window) -> Ui { std.hot.with_box<Kept, Ui>(w.raw) { kept => kept.ui } }
+
+pub fn Window.state(w: Window) -> u64 { std.hot.with_box<Kept, u64>(w.raw) { kept => kept.state } }
+
+/// Asks the state something.
+pub fn Window.read<R>(w: Window, f: |app.State| -> R from { f }) -> R { std.hot.with_box<app.State, R>(w.state(), f) }
+
+/// Has the state handle an event, and does what follows from it.
+pub fn Window.send(w: Window, move event: app.Event) needs { Desktop, std.Unsafe } {
+    let raw = w.state()
+    let state = std.hot.box_take<app.State>(raw)
+    state.handle(event)
+    std.hot.box_put(raw, state)
+    w.follow()
+}
+
+/// Takes the answer of a thread.
+pub fn Window.receive(w: Window, answer: Answer) needs { Desktop, std.Unsafe } {
+    let raw = w.state()
+    let state = std.hot.box_take<app.State>(raw)
+    match answer {
+        .Decoded { ticket, picture } => state.decoded(ticket, if picture is .Some(p) { .Some(loader.Picture.new(p.surface, p.about.clone())) } else { .None })
+        .FilmOpened { ticket, film } => if film is .Some(film) {
+            w.film_set(.Some(film.source))
+            let surfaces = Vec.new_linear<loader.Surface>()
+            for raw in film.surfaces { surfaces.push_linear(loader.Surface.new(raw)) }
+            state.film_opened(ticket, surfaces, film.delays, film.loops)
+        }
+        .FrameArrived { ticket } => state.frame_arrived(ticket)
+        .Copied { png, tiff, path } => {
+            let is_copied = copy_picture(png, tiff, path)
+            let name = app.Origin { path: path.clone() }.name()
+            state.handle(.Say(if is_copied { "Copied $name" } else { "Could not copy $name to the clipboard" }))
+        }
+        .Said(text) => state.handle(.Say(text.clone()))
+    }
+    std.hot.box_put(raw, state)
+    w.follow()
+}
+
+@c_fn("nanoview_deliver")
+pub fn deliver(raw: u64) {
+    provide { Live, std.Unsafe } {
+        let Delivery { window, answer } = std.hot.box_into_inner<Delivery>(raw)
+        window.receive(answer)
+    }
+}
+
+/// Carries out what the state asks for, and shows it.
+pub fn Window.follow(w: Window) needs { Desktop, std.Unsafe } {
+    let effects = std.hot.with_box_mut<app.State, Vec<app.Effect>>(w.state()) { mut state => std.mem.take(mut state.effects) }
+    for effect in effects { w.carry_out(effect) }
+    let ui = w.ui()
+    let .Some(view) = ui.view else { return }
+    let state = std.hot.box_take<app.State>(w.state())
+    let scene = state.scene()
+    let wake = state.wake()
+    let is_loading = state.status == .Loading
+    std.hot.box_put(w.state(), state)
+    let before = std.hot.with_box_mut<Kept, app.Scene>(w.raw) { mut kept => std.mem.replace(mut kept.scene, scene.clone()) }
+    w.draw(before, scene)
+    if !ui.is_visible && !is_loading && Cocoa.is_running(Cocoa.shared_application(Cocoa.ns_application())) { w.show() }
+    if wake != ui.wake {
+        let tick = Runtime.selector(c"nanoviewTick:")
+        Cocoa.perform_cancel(Cocoa.ns_object(), view, tick, .None)
+        if wake is .Some(at) {
+            let now = std.sys.Clock.now()
+            Cocoa.perform_later(view, tick, .None, if at > now { (at - now).to_f64() / 1.0e9 } else { 0.0 }, array([Constants.common_modes().read()]))
+        }
+        w.change { mut ui => ui.wake = wake }
+    }
+}
+
+pub fn Window.change(w: Window, f: |mut Ui| -> ()) { std.hot.with_box_mut<Kept, ()>(w.raw) { mut kept => f(mut kept.ui) } }
+
+pub fn Window.film_set(w: Window, source: Option<Id>) needs { C } {
+    if w.ui().film is .Some(old) { C.release(old) }
+    w.change { mut ui => ui.film = source }
+}
+
+/// The picture of the clipboard for a thread that is to read `origin`, which releases it.
+pub fn Window.pasted_for(w: Window, origin: app.Origin) -> Option<Id> needs { Cocoa } {
+    if !origin.path.is_empty() { return .None }
+    .Some(Cocoa.retain(w.ui().pasted?))
+}
+
+pub fn Window.carry_out(w: Window, effect: app.Effect) needs { Desktop, std.Unsafe } {
+    let ui = w.ui()
+    let application = Cocoa.shared_application(Cocoa.ns_application())
+    match effect {
+        .Decode { ticket, origin, bounds, whole, urgent } => w.start(.Decode { ticket, origin: origin.clone(), pasted: w.pasted_for(origin), bounds, whole }, urgent)
+        .OpenFilm { ticket, path } => w.start(.OpenFilm { ticket, path: path.clone() }, true)
+        .DecodeFrame { ticket, frame, surface } => if ui.film is .Some(source) { w.start(.Frame { ticket, source: C.retain(source), frame, surface: Cocoa.retain(Id { raw: surface }) }, true) }
+        .CloseFilm => w.film_set(.None)
+        .CopyPicture(origin) => w.start(.Copy { origin: origin.clone(), pasted: w.pasted_for(origin) }, true)
+        .Resize { width, height } => w.resize(width, height)
+        .FullScreen(on) => if ui.window is .Some(window) && w.is_full_screen() != on { Cocoa.toggle_full_screen(window, .None) }
+        .AlwaysOnTop(on) => if ui.window is .Some(window) { Cocoa.set_level(window, if on { LEVEL_FLOATING } else { 0 }) }
+        .ChooseFiles => {
+            let panel = Cocoa.open_panel(Cocoa.ns_open_panel())
+            Cocoa.set_allows_multiple_selection(panel, true)
+            Cocoa.set_can_choose_directories(panel, true)
+            Cocoa.set_allowed_content_types(panel, picture_types())
+            if Cocoa.run_modal(panel) == RESPONSE_OK { w.send(.Open(paths_of(Cocoa.urls(panel)))) }
+        }
+        .SaveAs { origin, dir, name } => {
+            let panel = Cocoa.save_panel(Cocoa.ns_save_panel())
+            Cocoa.set_name_field(panel, string(name))
+            if !dir.is_empty() { Cocoa.set_directory_url(panel, url_of(dir)) }
+            if Cocoa.type_with_identifier(Cocoa.ut_type(), string("public.png")) is .Some(png) { Cocoa.set_allowed_content_types(panel, array([png])) }
+            if Cocoa.run_modal(panel) == RESPONSE_OK && Cocoa.url(panel) is .Some(url) && Cocoa.path(url) is .Some(target) {
+                w.start(.Save { origin: origin.clone(), pasted: w.pasted_for(origin), target: text_of(target) }, true)
+            }
+        }
+        .CopyText(text) => {
+            let pasteboard = Cocoa.general_pasteboard(Cocoa.ns_pasteboard())
+            let _ = Cocoa.clear_contents(pasteboard)
+            let _ = Cocoa.set_string(pasteboard, string(text), Constants.string_type().read())
+        }
+        .ReadClipboard => w.paste()
+        .Reveal(path) => Cocoa.show_in_finder(Cocoa.shared_workspace(Cocoa.ns_workspace()), urls_of([path.clone()]))
+        .AskName { name, selected } => w.ask_name(name, selected)
+        .StopAsking => if ui.field is .Some(field) && ui.window is .Some(window) && ui.view is .Some(view) {
+            w.change { mut ui => ui.field = .None }
+            Cocoa.remove_from_superview(field)
+            Cocoa.release(field)
+            let _ = Cocoa.make_first_responder(window, view)
+        }
+        .OpenWindow(files) => if Cocoa.bundle_url(Cocoa.main_bundle(Cocoa.ns_bundle())) is .Some(bundle) {
+            let configuration = Cocoa.configuration(Cocoa.ns_workspace_open_configuration())
+            Cocoa.set_creates_new_instance(configuration, true)
+            Cocoa.open_urls(Cocoa.shared_workspace(Cocoa.ns_workspace()), urls_of(files), bundle, configuration, .None)
+        }
+    }
+}
+
+priv const RESPONSE_OK: i64 = 1
+priv const LEVEL_FLOATING: i64 = 3
+
+/// What the open panel offers.
+priv fn picture_types() -> Id needs { Cocoa } {
+    let types = Cocoa.array_new(Cocoa.ns_mutable_array())
+    for extension in folder.EXTENSIONS { if Cocoa.type_for_extension(Cocoa.ut_type(), string(extension)) is .Some(found) { Cocoa.add_object(types, found) } }
+    types
+}
+
+// The window and its layers.
+
+/// Makes the window, which stays hidden until there is something to show.
+pub fn Window.build(w: Window, options: settings.Settings) -> Id needs { Mac, std.Unsafe } {
+    let size = rect(0.0, 0.0, WIDTH, HEIGHT)
+    let titled_closable_miniaturizable_resizable_full_size: u64 = 1 | 2 | 4 | 8 | (1 << 15)
+    let backing_buffered: u64 = 2
+    let window = Cocoa.init_window(Cocoa.alloc(Cocoa.ns_window()), size, titled_closable_miniaturizable_resizable_full_size, backing_buffered, true)
+    let title_hidden: i64 = 1
+    let tabbing_disallowed: i64 = 2
+    Cocoa.set_titlebar_transparent(window, true)
+    Cocoa.set_title_visibility(window, title_hidden)
+    Cocoa.set_tabbing_mode(window, tabbing_disallowed)
+    Cocoa.set_content_min_size(window, Size { width: 320.0, height: 240.0 })
+    if options.background is .Some(color) {
+        Cocoa.set_background_color(window, Cocoa.color_srgb(Cocoa.ns_color(), color.red.to_f64() / 255.0, color.green.to_f64() / 255.0, color.blue.to_f64() / 255.0, 1.0))
+    }
+    if options.always_on_top { Cocoa.set_level(window, LEVEL_FLOATING) }
+
+    let view = Cocoa.init_frame(Cocoa.alloc(view_class()), size)
+    payload_set(view, w.raw)
+    Cocoa.set_wants_layer(view, true)
+    // The layers of the picture have a view of their own below the ones with text.
+    let stage = Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_view()), size)
+    let root = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
+    Cocoa.set_geometry_flipped(root, true)
+    Cocoa.set_layer(stage, root)
+    Cocoa.set_wants_layer(stage, true)
+    Cocoa.set_autoresizing_mask(stage, WIDTH_SIZABLE | HEIGHT_SIZABLE)
+    Cocoa.set_accessibility_element(stage, true)
+    Cocoa.set_accessibility_role(stage, string("AXImage"))
+    Cocoa.add_subview(view, stage)
+    let checkers = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
+    Cocoa.set_masks_to_bounds(checkers, true)
+    Cocoa.add_sublayer(root, checkers)
+    let picture = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
+    // The surface is often larger than it is shown.
+    Cocoa.set_minification_filter(picture, string("trilinear"))
+    Cocoa.add_sublayer(root, picture)
+
+    Cocoa.register_for_dragged_types(view, array([Constants.file_url_type().read()]))
+    Cocoa.set_content_view(window, view)
+    let _ = Cocoa.make_first_responder(window, view)
+    Cocoa.set_delegate(window, .Some(view))
+    w.change { mut ui =>
+        ui.window = .Some(window)
+        ui.view = .Some(view)
+        ui.picture = .Some(picture)
+        ui.checkers = .Some(checkers)
+    }
+    view
+}
+
+/// Edges of a view that move with its superview, and sides that grow with it. The view with these is flipped.
+priv const LEFT_MOVES: u64 = 1
+priv const WIDTH_SIZABLE: u64 = 2
+priv const TOP_MOVES: u64 = 8
+priv const HEIGHT_SIZABLE: u64 = 16
+priv const BOTTOM_MOVES: u64 = 32
+
+pub fn Window.show(w: Window) needs { Cocoa } {
+    let ui = w.ui()
+    let .Some(window) = ui.window else { return }
+    if ui.is_visible { return }
+    w.change { mut ui => ui.is_visible = true }
+    Cocoa.center(window)
+    Cocoa.make_key_and_order_front(window, .None)
+}
+
+pub fn Window.is_full_screen(w: Window) -> bool needs { Cocoa } {
+    let full_screen: u64 = 1 << 14
+    w.ui().window is .Some(window) && Cocoa.style_mask(window) & full_screen != 0
+}
+
+pub fn Window.measure(w: Window) -> Option<app.Window> needs { Cocoa } {
+    let ui = w.ui()
+    let window = ui.window?
+    let size = Cocoa.bounds(ui.view?).size
+    // A window that is not on screen yet has no screen.
+    let on = Cocoa.screen(window)
+    let screen = if (if on.is_some() { on } else { Cocoa.main_screen(Cocoa.ns_screen()) }) is .Some(screen) { Cocoa.visible_frame(screen).size } else { Size {} }
+    .Some(app.Window { width: size.width, height: size.height, density: Cocoa.backing_scale_factor(window), screen_width: screen.width, screen_height: screen.height, full_screen: w.is_full_screen() })
+}
+
+/// Gives the window a new size. Its top left corner stays, unless the window would leave the screen.
+pub fn Window.resize(w: Window, width: f64, height: f64) needs { Cocoa } {
+    let .Some(window) = w.ui().window else { return }
+    let old = Cocoa.frame(window)
+    let new = Cocoa.frame_for_content(window, rect(old.origin.x, 0.0, width, height))
+    new.origin.y = old.origin.y + old.size.height - new.size.height
+    if Cocoa.screen(window) is .Some(screen) {
+        let room = Cocoa.visible_frame(screen)
+        new.origin.x = new.origin.x.min(room.origin.x + room.size.width - new.size.width).max(room.origin.x)
+        new.origin.y = new.origin.y.min(room.origin.y + room.size.height - new.size.height).max(room.origin.y)
+    }
+    Cocoa.set_window_frame(window, new, true)
+}
+
+// Drawing.
+
+pub fn Window.draw(w: Window, before: app.Scene, scene: app.Scene) needs { Mac, std.Unsafe } {
+    let ui = w.ui()
+    let .Some(window) = ui.window else { return }
+    if scene.picture != before.picture { w.place(scene.picture) }
+    if scene.title != before.title || !ui.is_visible { Cocoa.set_title(window, string(scene.title)) }
+    w.write(.Message, before.message, scene.message)
+    w.write(.Hint, before.hint, scene.hint)
+    w.write(.Info, std.text.join(before.info, "\n"), std.text.join(scene.info, "\n"))
+    w.write(.Details, std.text.join(before.details, "\n"), std.text.join(scene.details, "\n"))
+}
+
+pub fn Window.place(w: Window, picture: Option<app.Placement>) needs { Cocoa, Constants, C, std.Unsafe } {
+    let ui = w.ui()
+    let .Some(layer) = ui.picture else { return }
+    let .Some(checkers) = ui.checkers else { return }
+    let .Some(window) = ui.window else { return }
+    let .Some(view) = ui.view else { return }
+    Cocoa.begin(Cocoa.ca_transaction())
+    Cocoa.set_disable_actions(Cocoa.ca_transaction(), true)
+    if picture is .Some(p) {
+        // Between device pixels, a picture at 100 % would be blurred.
+        let density = Cocoa.backing_scale_factor(window)
+        let x = (p.x * density).round() / density
+        let y = (p.y * density).round() / density
+        let is_turned = p.turns % 2 == 1
+        Cocoa.set_contents(layer, .Some(Id { raw: p.surface }))
+        Cocoa.set_bounds(layer, if is_turned { rect(0.0, 0.0, p.height, p.width) } else { rect(0.0, 0.0, p.width, p.height) })
+        Cocoa.set_position(layer, Point { x: x + p.width / 2.0, y: y + p.height / 2.0 })
+        Cocoa.set_affine_transform(layer, transform_of(p))
+        Cocoa.set_magnification_filter(layer, string(if p.sharp { "nearest" } else { "linear" }))
+        if p.checker > 0.0 {
+            let size = Cocoa.bounds(view).size
+            let left = x.max(0.0)
+            let top = y.max(0.0)
+            Cocoa.set_frame(checkers, rect(left, top, (x + p.width).min(size.width) - left, (y + p.height).min(size.height) - top))
+            let side = p.checker * app.CHECKER_COUNT.to_f64()
+            if w.squares(checkers) is .Some(squares) { Cocoa.set_frame(squares, rect(0.0, 0.0, side, side)) }
+        }
+    } else { Cocoa.set_contents(layer, .None) }
+    Cocoa.set_hidden(checkers, !(picture is .Some(p) && p.checker > 0.0))
+    Cocoa.commit(Cocoa.ca_transaction())
+}
+
+/// A turn to the right, and then the mirrors. Below a layer with flipped geometry, transforms still count y upward.
+priv fn transform_of(p: app.Placement) -> Transform {
+    let (cosine, sine): (f64, f64) = match p.turns % 4 {
+        0 => (1.0, 0.0)
+        1 => (0.0, 1.0)
+        2 => (-1.0, 0.0)
+        _ => (0.0, -1.0)
+    }
+    let across = if p.mirror { -1.0 } else { 1.0 }
+    let down = if p.flip { -1.0 } else { 1.0 }
+    Transform { a: across * cosine, b: -down * sine, c: across * sine, d: down * cosine }
+}
+
+/// The layer of the checkerboard: a picture with one pixel for each square.
+pub fn Window.squares(w: Window, checkers: Id) -> Option<Id> needs { Cocoa, Constants, C, std.Unsafe } {
+    if w.ui().squares is .Some(squares) { return .Some(squares) }
+    let surface = surface_new(loader.Size { width: app.CHECKER_COUNT, height: app.CHECKER_COUNT })?
+    let _ = Cocoa.lock(surface, 0, 0)
+    for row in 0..app.CHECKER_COUNT {
+        for column in 0..app.CHECKER_COUNT {
+            let pixel = Cocoa.base_address(surface) + row * Cocoa.bytes_per_row(surface).to_u64() + column * 4
+            std.ffi.MutPtr<u32>.from_raw(pixel).write(if (row + column) % 2 == 0 { 0xFFB3_B3B3 } else { 0xFFE6_E6E6 })
+        }
+    }
+    let _ = Cocoa.unlock(surface, 0, 0)
+    let squares = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
+    Cocoa.set_contents(squares, .Some(surface))
+    Cocoa.release(surface)
+    Cocoa.set_magnification_filter(squares, string("nearest"))
+    Cocoa.add_sublayer(checkers, squares)
+    w.change { mut ui => ui.squares = .Some(squares) }
+    .Some(squares)
+}
+
+// Text over the picture.
+
+@derive(Copy, Eq)
+priv enum Place { Message, Info, Details, Hint }
+
+/// Text, in a dark box except for the hint.
+@derive(Copy)
+priv struct Label { frame: Id, text: Id }
+
+priv const MARGIN: f64 = 12.0
+priv const PADDING_ACROSS: f64 = 8.0
+priv const PADDING_DOWN: f64 = 4.0
+priv const DETAILS_WIDTH: f64 = 300.0
+
+pub fn Window.write(w: Window, place: Place, before: str, text: str) needs { Cocoa } {
+    if text == before && !(place == .Hint && !w.ui().is_visible) { return }
+    let ui = w.ui()
+    let .Some(view) = ui.view else { return }
+    let known = match place {
+        .Message => ui.message
+        .Info => ui.info
+        .Details => ui.details
+        .Hint => ui.hint
+    }
+    if text.is_empty() {
+        if known is .Some(label) { Cocoa.set_hidden(label.frame, true) }
+        return
+    }
+    let label = known ?? w.label_new(view, place)
+    Cocoa.set_string_value(label.text, string(text))
+    Cocoa.size_to_fit(label.text)
+    let size = Cocoa.frame(label.text).size
+    let room = Cocoa.bounds(view).size
+    if place == .Hint {
+        // Its new frame changes the one of the text in it.
+        Cocoa.set_frame(label.frame, rect(0.0, (room.height - size.height) / 2.0, room.width, size.height))
+        Cocoa.set_frame(label.text, rect(0.0, 0.0, room.width, size.height))
+    } else {
+        let title_bar = if ui.window is .Some(window) { room.height - Cocoa.content_layout_rect(window).size.height } else { 0.0 }
+        let width = if place == .Details { DETAILS_WIDTH - 2.0 * PADDING_ACROSS } else { size.width.min(room.width - 2.0 * (MARGIN + PADDING_ACROSS)) }
+        let height = size.height + 2.0 * PADDING_DOWN
+        let x = if place == .Details { (room.width - DETAILS_WIDTH - MARGIN).max(MARGIN) } else { MARGIN }
+        let y = match place {
+            .Details => title_bar + MARGIN
+            .Info => room.height - 20.0 - height
+            _ => room.height - 68.0 - height
+        }
+        Cocoa.set_frame(label.text, rect(PADDING_ACROSS, PADDING_DOWN, width, size.height))
+        Cocoa.set_frame(label.frame, rect(x, y, width + 2.0 * PADDING_ACROSS, height))
+    }
+    Cocoa.set_hidden(label.frame, false)
+}
+
+pub fn Window.label_new(w: Window, view: Id, place: Place) -> Label needs { Cocoa } {
+    let text = Cocoa.label(Cocoa.ns_text_field(), string(""))
+    let frame = new(Cocoa.ns_view())
+    let is_hint = place == .Hint
+    Cocoa.set_font(text, Cocoa.system_font(Cocoa.ns_font(), if is_hint { 14.0 } else { 12.0 }))
+    if is_hint {
+        let center: i64 = 1
+        Cocoa.set_alignment(text, center)
+        Cocoa.set_text_color(text, Cocoa.color_secondary(Cocoa.ns_color()))
+        Cocoa.set_autoresizing_mask(text, WIDTH_SIZABLE)
+        Cocoa.set_autoresizing_mask(frame, WIDTH_SIZABLE | TOP_MOVES | BOTTOM_MOVES)
+    } else {
+        let truncating_tail: u64 = 4
+        Cocoa.set_line_break_mode(text, truncating_tail)
+        Cocoa.set_text_color(text, Cocoa.color_white(Cocoa.ns_color()))
+        Cocoa.set_wants_layer(frame, true)
+        Cocoa.set_background_color(Cocoa.layer(frame), Cocoa.cg_color(Cocoa.color_srgb(Cocoa.ns_color(), 0.0, 0.0, 0.0, 0.6)))
+        Cocoa.set_corner_radius(Cocoa.layer(frame), 6.0)
+        Cocoa.set_autoresizing_mask(frame, if place == .Details { LEFT_MOVES | BOTTOM_MOVES } else { TOP_MOVES })
+    }
+    Cocoa.add_subview(frame, text)
+    Cocoa.add_subview(view, frame)
+    let label = Label { frame, text }
+    w.change { mut ui =>
+        match place {
+            .Message => ui.message = .Some(label)
+            .Info => ui.info = .Some(label)
+            .Details => ui.details = .Some(label)
+            .Hint => ui.hint = .Some(label)
+        }
+    }
+    label
+}
+
+/// Shows a field for a new name.
+pub fn Window.ask_name(w: Window, name: str, selected: u64) needs { Cocoa } {
+    let ui = w.ui()
+    let .Some(window) = ui.window else { return }
+    let .Some(view) = ui.view else { return }
+    let field = Cocoa.retain(Cocoa.text_field(Cocoa.ns_text_field(), string(name)))
+    Cocoa.size_to_fit(field)
+    let room = Cocoa.bounds(view).size
+    let title_bar = room.height - Cocoa.content_layout_rect(window).size.height
+    Cocoa.set_frame(field, rect(MARGIN, title_bar + MARGIN, (room.width - 2.0 * MARGIN).min(360.0), Cocoa.frame(field).size.height))
+    Cocoa.set_delegate(field, .Some(view))
+    Cocoa.add_subview(view, field)
+    w.change { mut ui => ui.field = .Some(field) }
+    let _ = Cocoa.make_first_responder(window, field)
+    let units: u64 = 0
+    for c in name[..selected].chars() { units += if c > 0xFFFF { 2 } else { 1 } }
+    if Cocoa.current_editor(field) is .Some(editor) { Cocoa.set_selected_range(editor, Range { location: 0, length: units }) }
+}
+
+// The clipboard.
+
+priv fn file_urls(pasteboard: Id) -> Vec<str> needs { Cocoa, Constants, std.Unsafe } {
+    let files_only = dictionary([(Constants.file_urls_only().read(), yes())])
+    if Cocoa.read_objects(pasteboard, array([Cocoa.ns_url()]), files_only) is .Some(urls) { paths_of(urls) } else { [] }
+}
+
+priv const PICTURE_TYPES: [str; 5] = ["public.png", "public.tiff", "public.jpeg", "public.heic", "com.compuserve.gif"]
+
+pub fn Window.paste(w: Window) needs { Desktop, std.Unsafe } {
+    let pasteboard = Cocoa.general_pasteboard(Cocoa.ns_pasteboard())
+    let picture: Option<Id> = .None
+    for name in PICTURE_TYPES { if picture.is_none() { picture = Cocoa.data_for_type(pasteboard, string(name)) } }
+    if picture is .Some(data) {
+        if w.ui().pasted is .Some(old) { Cocoa.release(old) }
+        let kept = Cocoa.retain(data)
+        w.change { mut ui => ui.pasted = .Some(kept) }
+    }
+    let text = if Cocoa.string_for_type(pasteboard, Constants.string_type().read()) is .Some(text) { text_of(text) } else { "" }
+    w.send(.Pasted { files: file_urls(pasteboard), text, has_picture: picture.is_some() })
+}
+
+/// Takes over the data.
+priv fn copy_picture(png: Id, tiff: Id, path: str) -> bool needs { Cocoa, Constants, std.Unsafe } {
+    let pasteboard = Cocoa.general_pasteboard(Cocoa.ns_pasteboard())
+    let item = new(Cocoa.ns_pasteboard_item())
+    let _ = Cocoa.set_data(item, Cocoa.autorelease(png), Constants.png_type().read())
+    let _ = Cocoa.set_data(item, Cocoa.autorelease(tiff), Constants.tiff_type().read())
+    if !path.is_empty() && Cocoa.absolute_string(url_of(path)) is .Some(url) { let _ = Cocoa.set_string(item, url, Constants.file_url_type().read()) }
+    let _ = Cocoa.clear_contents(pasteboard)
+    Cocoa.write_objects(pasteboard, array([item]))
+}

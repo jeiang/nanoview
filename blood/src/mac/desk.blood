@@ -1,0 +1,30 @@
+/// Files by way of macOS, and the places where the app keeps its own.
+namespace mac
+
+pub layer Finder: desk.Desk needs { Cocoa, C } {
+    fn trash(path: str) -> str fails { desk.NotMoved } {
+        let to: u64 = 0
+        if !Cocoa.trash_item(Cocoa.default_manager(Cocoa.ns_file_manager()), url_of(path), mut to, .None) || to == 0 { fail desk.NotMoved.Refused }
+        text_of(Cocoa.path(Id { raw: to }) ?? string(""))
+    }
+    fn move_new(from: str, to: str) fails { desk.NotMoved } {
+        let fail_if_exists: u32 = 4
+        provide { std.mem.Arena } {
+            let source = std.ffi.CStr.from_str(from) catch { _ => fail desk.NotMoved.Refused }
+            let target = std.ffi.CStr.from_str(to) catch { _ => fail desk.NotMoved.Refused }
+            let _ = C.rename_with(source, target, fail_if_exists) catch { e => {
+                if e.code == std.os.EEXIST { fail desk.NotMoved.Exists }
+                if e.code == std.os.ENOENT { fail desk.NotMoved.Missing }
+                fail desk.NotMoved.Refused
+            } }
+        }
+    }
+    fn dates(path: str) -> desk.Dates {
+        let created = string("NSURLCreationDateKey")
+        let added = string("NSURLAddedToDirectoryDateKey")
+        let .Some(values) = Cocoa.resource_values(url_of(path), array([created, added]), .None) else { return desk.Dates {} }
+        desk.Dates { created: nanoseconds(Cocoa.object_for_key(values, created)), added: nanoseconds(Cocoa.object_for_key(values, added)) }
+    }
+}
+
+priv fn nanoseconds(date: Option<Id>) -> i64 needs { Cocoa } { if date is .Some(date) { (Cocoa.seconds_since_1970(date) * 1.0e9).to_i64() } else { 0 } }

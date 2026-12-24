@@ -1,0 +1,90 @@
+/// ImageIO cannot read QOI, so it gets such a file as BMP.
+namespace qoi
+
+/// `qoif`.
+priv const MAGIC: u32 = 0x716F_6966
+priv const PIXELS_MAX: u64 = 64_000_000
+/// A BMP file header, and the version 4 header that has a mask for alpha.
+priv const HEADER: u64 = 14 + 108
+
+/// The picture as a BMP file, or `.None` if the bytes are not a whole QOI file.
+pub fn to_bmp(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 14 || std.bytes.load_u32_be(file, 0) != MAGIC { return .None }
+    let width = std.bytes.load_u32_be(file, 4).to_u64()
+    let height = std.bytes.load_u32_be(file, 8).to_u64()
+    if width == 0 || height == 0 || width > PIXELS_MAX || height > PIXELS_MAX || width * height > PIXELS_MAX { return .None }
+    let bmp = header(width, height)
+    let end = bmp.len()
+    let seen: [u32; 64] = [0; 64]
+    let red: u8 = 0
+    let green: u8 = 0
+    let blue: u8 = 0
+    let alpha: u8 = 255
+    let at: u64 = 14
+    let out = HEADER
+    while out < end {
+        if at >= file.len() { return .None }
+        let code = file[at]
+        let run: u64 = 1
+        let length: u64 = if code == 0xFF { 5 } else if code == 0xFE { 4 } else if code >> 6 == 2 { 2 } else { 1 }
+        if at + length > file.len() { return .None }
+        if code >= 0xFE {
+            red = file[at + 1]
+            green = file[at + 2]
+            blue = file[at + 3]
+            if code == 0xFF { alpha = file[at + 4] }
+        } else {
+            match code >> 6 {
+                0 => {
+                    let pixel = seen[code.to_u64()]
+                    red = (pixel >> 16 & 0xFF).to_u8()
+                    green = (pixel >> 8 & 0xFF).to_u8()
+                    blue = (pixel & 0xFF).to_u8()
+                    alpha = (pixel >> 24).to_u8()
+                }
+                1 => {
+                    red = moved(red, code >> 4 & 3, 2)
+                    green = moved(green, code >> 2 & 3, 2)
+                    blue = moved(blue, code & 3, 2)
+                }
+                2 => {
+                    let by = code & 63
+                    red = moved(red, by + (file[at + 1] >> 4), 40)
+                    green = moved(green, by, 32)
+                    blue = moved(blue, by + (file[at + 1] & 15), 40)
+                }
+                _ => run = (code & 63).to_u64() + 1
+            }
+        }
+        at += length
+        let slot = (red.to_u64() * 3 + green.to_u64() * 5 + blue.to_u64() * 7 + alpha.to_u64() * 11) % 64
+        seen[slot] = alpha.to_u32() << 24 | red.to_u32() << 16 | green.to_u32() << 8 | blue.to_u32()
+        for _ in 0..run {
+            if out == end { break }
+            bmp[out] = blue
+            bmp[out + 1] = green
+            bmp[out + 2] = red
+            bmp[out + 3] = alpha
+            out += 4
+        }
+    }
+    .Some(bmp)
+}
+
+/// The channel so much higher and lower, around the ends.
+priv fn moved(channel: u8, up: u8, down: u64) -> u8 { ((channel.to_u64() + 256 + up.to_u64() - down) & 0xFF).to_u8() }
+
+/// The headers of a BMP file with four bytes for a pixel, and room for the pixels.
+priv fn header(width: u64, height: u64) -> Vec<u8> {
+    let size = width * height * 4
+    let bmp = std.bytes.of_str("BM")
+    let bitfields: u64 = 3
+    // Rows go from the top down when the height is below zero.
+    let fields: [(u64, u64); 21] = [
+        (HEADER + size, 4), (0, 4), (HEADER, 4), (108, 4), (width, 4), ((1 << 32) - height, 4), (1, 2), (32, 2), (bitfields, 4), (size, 4), (2835, 4), (2835, 4), (0, 4), (0, 4)
+        (0x00FF_0000, 4), (0x0000_FF00, 4), (0x0000_00FF, 4), (0xFF00_0000, 4), (0x7352_4742, 4), (0, 32), (0, 16)
+    ]
+    for (value, bytes) in fields { for i in 0..bytes { bmp.push(if i < 8 { (value >> (i * 8) & 0xFF).to_u8() } else { 0 }) } }
+    bmp.resize_u8(HEADER + size, 0)
+    bmp
+}

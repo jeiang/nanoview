@@ -1,0 +1,27 @@
+namespace qoi
+
+/// A file of 4 × 2 pixels with each kind of chunk: RGBA, RGB, a small difference, a larger one, an index and a run.
+priv const FILE: [u8; 33] = [
+    'q', 'o', 'i', 'f', 0, 0, 0, 4, 0, 0, 0, 2, 4, 0
+    0xFF, 10, 20, 30, 40, 0xFE, 100, 110, 120, 0x40 | 3 << 4 | 2 << 2 | 1, 0x80 | 42, 0x9 << 4 | 6, 12, 0xC0 | 2
+    0, 0, 0, 0, 0
+]
+
+test "each kind of chunk gives its pixels" {
+    let .Some(bmp) = to_bmp(FILE) else { assert false; return }
+    // The second pixel keeps the alpha of the first. The fifth is the first again, and the run repeats it.
+    let first: [u8; 4] = [30, 20, 10, 40]
+    let pixels: [[u8; 4]; 8] = [first, [120, 110, 100, 40], [119, 110, 101, 40], [127, 120, 112, 40], first, first, first, first]
+    for i in 0..8 { for channel in 0..4 { assert bmp[HEADER + i * 4 + channel] == pixels[i][channel] } }
+    assert bmp.len() == HEADER + 32 && std.bytes.load_u32_le(bmp, 2).to_u64() == bmp.len()
+}
+
+test "a file that is cut or is something else has no picture, and nothing traps" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for length in 0..27 { assert to_bmp(FILE[..length]).is_none() }
+    let file = std.slice.to_vec(FILE)
+    for _ in 0..8 { file[t.pick(file.len())] = t.pick(256).to_u8() }
+    // Not a large size, which would only take time.
+    for i in [4u64, 5, 6, 8, 9, 10] { file[i] = 0 }
+    let _ = to_bmp(file)
+}

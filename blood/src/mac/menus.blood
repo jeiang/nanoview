@@ -1,0 +1,154 @@
+/// The menu bar and the context menu. The tag of an item is the index of its command in `actions.ALL`, or of a recent file.
+namespace mac
+
+priv const GROUPS: [(str, actions.Group); 4] = [("File", .File), ("Edit", .Edit), ("View", .View), ("Go", .Go)]
+
+priv const COMMAND: u64 = 1 << 20
+priv const OPTION: u64 = 1 << 19
+priv const CONTROL: u64 = 1 << 18
+priv const SHIFT: u64 = 1 << 17
+
+priv fn menu_new(title: str) -> Id needs { Cocoa } { Cocoa.autorelease(Cocoa.init_title(Cocoa.alloc(Cocoa.ns_menu()), string(title))) }
+
+/// An item that whoever has the keyboard carries out.
+priv fn add(menu: Id, title: str, action: std.ffi.CStr, key: str, modifiers: u64) needs { Runtime, Cocoa } {
+    let item = Cocoa.autorelease(Cocoa.init_menu_item(Cocoa.alloc(Cocoa.ns_menu_item()), string(title), .Some(Runtime.selector(action)), string(key)))
+    Cocoa.set_key_modifiers(item, modifiers)
+    Cocoa.add_item(menu, item)
+}
+
+priv fn add_separator(menu: Id) needs { Cocoa } { Cocoa.add_item(menu, Cocoa.separator_item(Cocoa.ns_menu_item())) }
+
+priv fn add_submenu(menu: Id, submenu: Id, title: str) needs { Cocoa } {
+    let item = Cocoa.autorelease(Cocoa.init_menu_item(Cocoa.alloc(Cocoa.ns_menu_item()), string(title), .None, string("")))
+    Cocoa.set_submenu(item, submenu)
+    Cocoa.add_item(menu, item)
+}
+
+/// An item that the view carries out.
+priv fn add_own(menu: Id, view: Id, title: str, action: std.ffi.CStr, tag: u64) -> Id needs { Runtime, Cocoa } {
+    let item = Cocoa.autorelease(Cocoa.init_menu_item(Cocoa.alloc(Cocoa.ns_menu_item()), string(title), .Some(Runtime.selector(action)), string("")))
+    Cocoa.set_target(item, view)
+    Cocoa.set_tag(item, tag.to_i64())
+    Cocoa.add_item(menu, item)
+    item
+}
+
+/// Adds the commands of a group with their keys, only those that do something now if `applicable`.
+pub fn Window.add_group(w: Window, menu: Id, view: Id, group: actions.Group, applicable: bool) needs { Runtime, Cocoa } {
+    for i in 0..actions.ALL.len() {
+        let info = actions.ALL[i].clone()
+        if info.group != group { continue }
+        let (can, key) = w.read { state => (state.can(info), state.keys.first(info.action)) }
+        if applicable && !can { continue }
+        let count = Cocoa.number_of_items(menu)
+        if info.section && count > 0 && !Cocoa.is_separator(Cocoa.item_at(menu, count - 1)) { add_separator(menu) }
+        let item = add_own(menu, view, info.title, c"nanoviewPerform:", i)
+        if key is .Some(key) {
+            // Menus draw the character that a keyboard sends for the backspace key as another one.
+            Cocoa.set_key_equivalent(item, string(std.text.from_scalar(if key.key == actions.BACKSPACE { 0x08 } else { key.key })))
+            Cocoa.set_key_modifiers(item, (if key.cmd { COMMAND } else { 0 }) | (if key.alt { OPTION } else { 0 }) | (if key.ctrl { CONTROL } else { 0 }) | if key.shift { SHIFT } else { 0 })
+        }
+        if info.action == .Open {
+            let recent = menu_new("Open Recent")
+            Cocoa.set_delegate(recent, .Some(view))
+            add_submenu(menu, recent, "Open Recent")
+        }
+    }
+}
+
+pub fn Window.menu_bar(w: Window, application: Id) needs { Runtime, Cocoa } {
+    let .Some(view) = w.ui().view else { return }
+    let bar = menu_new("")
+    let app_menu = menu_new("nanoview")
+    add(app_menu, "About nanoview", c"orderFrontStandardAboutPanel:", "", 0)
+    add_separator(app_menu)
+    add(app_menu, "Hide nanoview", c"hide:", "h", COMMAND)
+    add(app_menu, "Hide Others", c"hideOtherApplications:", "h", COMMAND | OPTION)
+    add(app_menu, "Show All", c"unhideAllApplications:", "", 0)
+    add_separator(app_menu)
+    add(app_menu, "Quit nanoview", c"terminate:", "q", COMMAND)
+    add_submenu(bar, app_menu, "nanoview")
+    for (title, group) in GROUPS {
+        let menu = menu_new(title)
+        if group == .Edit {
+            // For the name field. The commands below share some of their keys.
+            add(menu, "Undo", c"undo:", "z", COMMAND)
+            add(menu, "Redo", c"redo:", "z", COMMAND | SHIFT)
+            add_separator(menu)
+            add(menu, "Cut", c"cut:", "x", COMMAND)
+            add(menu, "Copy", c"copy:", "c", COMMAND)
+            add(menu, "Paste Text", c"paste:", "v", COMMAND)
+            add(menu, "Select All", c"selectAll:", "a", COMMAND)
+            add_separator(menu)
+        }
+        w.add_group(menu, view, group, false)
+        if group == .File {
+            add_separator(menu)
+            add(menu, "Close Window", c"performClose:", "w", COMMAND)
+        }
+        add_submenu(bar, menu, title)
+    }
+    let window_menu = menu_new("Window")
+    add(window_menu, "Minimize", c"performMiniaturize:", "m", COMMAND)
+    add(window_menu, "Zoom", c"performZoom:", "", 0)
+    add_separator(window_menu)
+    add(window_menu, "Bring All to Front", c"arrangeInFront:", "", 0)
+    add_submenu(bar, window_menu, "Window")
+    Cocoa.set_main_menu(application, bar)
+    Cocoa.set_windows_menu(application, window_menu)
+}
+
+@c_fn("nanoview_menu_for_event")
+pub fn menu_for_event(view: Id, _cmd: Selector, _event: Id) -> Id {
+    provide { Runtime, Cocoa } {
+        let w = window_of(view)
+        let menu = menu_new("")
+        w.add_group(menu, view, .File, true)
+        add_separator(menu)
+        w.add_group(menu, view, .Edit, true)
+        add_separator(menu)
+        for (title, group) in [GROUPS[2], GROUPS[3]] {
+            let submenu = menu_new(title)
+            w.add_group(submenu, view, group, true)
+            if Cocoa.number_of_items(submenu) > 0 { add_submenu(menu, submenu, title) }
+        }
+        menu
+    }
+}
+
+/// Fills Open Recent.
+@c_fn("nanoview_menu_update")
+pub fn menu_update(view: Id, _cmd: Selector, menu: Id) {
+    provide { Runtime, Cocoa } {
+        let paths = window_of(view).read { state => state.recent.paths.clone() }
+        Cocoa.remove_all_items(menu)
+        for i in 0..paths.len() { let _ = add_own(menu, view, app.name_of(paths[i]), c"nanoviewOpenRecent:", i) }
+        if !paths.is_empty() { add_separator(menu) }
+        let _ = add_own(menu, view, "Clear Recent", c"nanoviewClearRecent:", 0)
+    }
+}
+
+/// Whether an item can be chosen. Also sets its check mark.
+@c_fn("nanoview_validate")
+pub fn validate(view: Id, _cmd: Selector, item: Id) -> bool {
+    provide { Runtime, Cocoa } {
+        let w = window_of(view)
+        let action = Cocoa.action(item)
+        if action == .Some(Runtime.selector(c"nanoviewOpenRecent:")) { return true }
+        if action == .Some(Runtime.selector(c"nanoviewClearRecent:")) { return w.read { state => !state.recent.paths.is_empty() } }
+        let info = actions.ALL[Cocoa.tag(item).to_u64()].clone()
+        let (can, checked) = w.read { state => (state.can(info) && !state.renaming, state.checked(info.action)) }
+        Cocoa.set_state(item, if checked == .Some(true) { 1 } else { 0 })
+        can
+    }
+}
+
+@c_fn("nanoview_perform")
+pub fn perform(view: Id, _cmd: Selector, item: Id) { provide { Live, std.Unsafe } { window_of(view).send(.Perform(actions.ALL[Cocoa.tag(item).to_u64()].action)) } }
+
+@c_fn("nanoview_open_recent")
+pub fn open_recent(view: Id, _cmd: Selector, item: Id) { provide { Live, std.Unsafe } { window_of(view).send(.OpenRecent(Cocoa.tag(item).to_u64())) } }
+
+@c_fn("nanoview_clear_recent")
+pub fn clear_recent(view: Id, _cmd: Selector, _item: Option<Id>) { provide { Live, std.Unsafe } { window_of(view).send(.ClearRecent) } }

@@ -1,0 +1,328 @@
+/// Decoding with ImageIO, on threads of GCD, into surfaces that Core Animation shows as they are.
+namespace mac
+
+/// Larger pictures are not read.
+priv const PIXELS_MAX: u64 = 256_000_000
+/// Larger ones are shown reduced only: this many take 256 MB.
+priv const WHOLE_PIXELS_MAX: u64 = 64_000_000
+/// The longest side of a texture.
+priv const SIDE_MAX: u64 = 16_384
+
+/// Surfaces of the system. Those that are lent it may take when it is short of memory.
+pub layer SystemSurfaces: loader.Surfaces needs { Cocoa } {
+    fn lend(raw: u64) {
+        let old: u32 = 0
+        let _ = Cocoa.set_purgeable(Id { raw }, VOLATILE, mut old)
+    }
+    fn claim(raw: u64) -> bool {
+        let old: u32 = 0
+        Cocoa.set_purgeable(Id { raw }, NON_VOLATILE, mut old) == 0 && old != EMPTY
+    }
+    fn free(raw: u64) { Cocoa.release(Id { raw }) }
+}
+
+priv const NON_VOLATILE: u32 = 0
+priv const VOLATILE: u32 = 1
+priv const EMPTY: u32 = 2
+
+/// Work for a thread. `pasted` is the picture of the clipboard, for an origin without a path.
+priv enum Task {
+    Decode { ticket: u64, origin: app.Origin, pasted: Option<Id>, bounds: loader.Size, whole: bool }
+    OpenFilm { ticket: u64, path: str }
+    Frame { ticket: u64, source: Id, frame: u64, surface: Id }
+    Copy { origin: app.Origin, pasted: Option<Id> }
+    Save { origin: app.Origin, pasted: Option<Id>, target: str }
+}
+
+priv struct Errand { window: Window, task: Task }
+
+/// What a thread has for the window. Whoever takes it owns the surfaces and objects in it.
+priv enum Answer {
+    Decoded { ticket: u64, picture: Option<Decoded> }
+    FilmOpened { ticket: u64, film: Option<OpenFilm> }
+    FrameArrived { ticket: u64 }
+    /// The bytes of a PNG and a TIFF file.
+    Copied { png: Id, tiff: Id, path: str }
+    Said(str)
+}
+
+priv struct Decoded { surface: u64, about: loader.About }
+
+priv struct OpenFilm { source: Id, surfaces: Vec<u64>, delays: Vec<u64>, loops: u64 }
+
+priv struct Delivery { window: Window, answer: Answer }
+
+pub extern service Threads {
+    @c_symbol("nanoview_work") fn work() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("nanoview_deliver") fn deliver() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// Has a thread do it. `Window.receive` gets the answer.
+pub fn Window.start(w: Window, move task: Task, urgent: bool) needs { C, Threads } {
+    let user_interactive: i64 = 0x21
+    let user_initiated: i64 = 0x19
+    C.async(C.global_queue(if urgent { user_interactive } else { user_initiated }, 0), std.hot.box_new_shared(Errand { window: w, task }), Threads.work())
+}
+
+@c_fn("nanoview_work")
+pub fn work(raw: u64) {
+    provide { Runtime, Cocoa, Constants, C, Threads, std.sys.SystemFs, std.Unsafe } {
+        let pool = Runtime.pool_push()
+        let Errand { window, task } = std.hot.box_into_inner<Errand>(raw)
+        C.async(Id { raw: Constants.main_queue().raw() }, std.hot.box_new_shared(Delivery { window, answer: task.run() }), Threads.deliver())
+        Runtime.pool_pop(pool)
+    }
+}
+
+/// ImageIO, and what it takes to use it.
+pub bundle Imaging = { Cocoa, Constants, C, std.sys.Fs }
+
+priv fn Task.run(task: Task) -> Answer needs { Imaging, std.Unsafe } {
+    match task {
+        .Decode { ticket, origin, pasted, bounds, whole } => .Decoded { ticket, picture: decode(origin, pasted, bounds, whole) }
+        .OpenFilm { ticket, path } => .FilmOpened { ticket, film: film_open(path) }
+        .Frame { ticket, source, frame, surface } => {
+            let _ = film_draw(source, frame, surface)
+            C.release(source)
+            Cocoa.release(surface)
+            .FrameArrived { ticket }
+        }
+        .Copy { origin, pasted } => {
+            if image_of(origin, pasted) is .Some(image) {
+                let png = encode(image, "public.png")
+                let tiff = encode(image, "public.tiff")
+                C.release(image)
+                if png is .Some(png) && tiff is .Some(tiff) { return .Copied { png: Cocoa.retain(png), tiff: Cocoa.retain(tiff), path: origin.path.clone() } }
+            }
+            .Said("Cannot copy ${origin.name()}")
+        }
+        .Save { origin, pasted, target } => {
+            let name = app.name_of(target)
+            if image_of(origin, pasted) is .Some(image) {
+                let png = encode(image, "public.png")
+                C.release(image)
+                // The old file stays as it is until the new one is complete.
+                if png is .Some(png) && Cocoa.write_to_file(png, string(target), true) { return .Said("Saved $name") }
+            }
+            .Said("Cannot save $name")
+        }
+    }
+}
+
+/// Opens a file, or the picture of the clipboard, and gives back the retained `pasted`.
+priv fn source_of(path: str, pasted: Option<Id>) -> Option<Id> needs { Imaging } {
+    if pasted is .Some(data) {
+        let source = C.image_source_data(data, .None)
+        Cocoa.release(data)
+        return checked(source?)
+    }
+    if checked(C.image_source_url(url_of(path), .None)?) is .Some(source) { return .Some(source) }
+    let bmp = qoi.to_bmp((try std.sys.Fs.read(path)).ok()?)?
+    checked(C.image_source_data(Cocoa.data_with_bytes(Cocoa.ns_data(), bmp, bmp.len()), .None)?)
+}
+
+/// The source if there is a picture in it.
+priv fn checked(source: Id) -> Option<Id> needs { C } {
+    if C.image_type(source).is_some() && C.image_count(source) > 0 { return .Some(source) }
+    C.release(source)
+    .None
+}
+
+/// The picture as large as it is in the file, upright, with its own colors.
+priv fn image_of(origin: app.Origin, pasted: Option<Id>) -> Option<Id> needs { Imaging, std.Unsafe } {
+    let source = source_of(origin.path, pasted)?
+    defer C.release(source)
+    let about = about_of(source, origin)?
+    if about.full.width * about.full.height > WHOLE_PIXELS_MAX { return .None }
+    thumbnail(source, origin.page, about.full.longest())
+}
+
+priv fn encode(image: Id, type_name: str) -> Option<Id> needs { Imaging } {
+    let data = Cocoa.data_new(Cocoa.ns_mutable_data())
+    let destination = C.image_destination(data, string(type_name), 1, .None)?
+    defer C.release(destination)
+    C.destination_add(destination, image, .None)
+    if C.destination_finish(destination) { .Some(data) } else { .None }
+}
+
+priv fn decode(origin: app.Origin, pasted: Option<Id>, bounds: loader.Size, whole: bool) -> Option<Decoded> needs { Imaging, std.Unsafe } {
+    let source = source_of(origin.path, pasted)?
+    defer C.release(source)
+    let about = about_of(source, origin)?
+    let full = about.full
+    if whole && (full.width * full.height > WHOLE_PIXELS_MAX || full.longest() > SIDE_MAX) { return .None }
+    about.size = if whole { full } else { full.within(bounds) }
+    let image = thumbnail(source, origin.page, about.size.longest())?
+    defer C.release(image)
+    let surface = surface_new(about.size)?
+    draw(image, surface, about.size)
+    .Some(Decoded { surface: surface.raw, about })
+}
+
+/// ImageIO reads a JPEG at an eighth, a quarter or half of its size where that is enough, and turns the picture upright.
+priv fn thumbnail(source: Id, index: u64, side: u64) -> Option<Id> needs { Imaging, std.Unsafe } {
+    let options = dictionary([(Constants.thumbnail_always().read(), yes()), (Constants.thumbnail_transform().read(), yes()), (Constants.thumbnail_size().read(), number(side.to_i64()))])
+    C.image_thumbnail(source, index, options)
+}
+
+/// A surface for sRGB pixels with premultiplied alpha.
+priv fn surface_new(size: loader.Size) -> Option<Id> needs { Cocoa, Constants, C, std.Unsafe } {
+    let surface = Cocoa.init_properties(Cocoa.alloc(Cocoa.io_surface()), dictionary([
+        (Constants.surface_width().read(), number(size.width.to_i64())), (Constants.surface_height().read(), number(size.height.to_i64()))
+        (Constants.surface_bytes_per_element().read(), number(4)), (Constants.surface_pixel_format().read(), number(PIXEL_FORMAT_BGRA))
+    ]))?
+    let space = C.color_space(Constants.srgb().read())
+    if C.color_space_properties(space) is .Some(properties) {
+        C.surface_set_value(surface, string("IOSurfaceColorSpace"), properties)
+        C.release(properties)
+    }
+    C.release(space)
+    .Some(surface)
+}
+
+priv const PIXEL_FORMAT_BGRA: i64 = 0x42475241
+
+/// Fills the surface with the image.
+priv fn draw(image: Id, surface: Id, size: loader.Size) needs { Cocoa, Constants, C, std.Unsafe } {
+    let _ = Cocoa.lock(surface, 0, 0)
+    let space = C.color_space(Constants.srgb().read())
+    let premultiplied_first_little_endian: u32 = 2 | (2 << 12)
+    if C.bitmap_context(Cocoa.base_address(surface), size.width, size.height, 8, Cocoa.bytes_per_row(surface).to_u64(), space, premultiplied_first_little_endian) is .Some(context) {
+        let blend_copy: i32 = 17
+        let quality_high: i32 = 3
+        C.set_blend_mode(context, blend_copy)
+        C.set_interpolation_quality(context, quality_high)
+        C.draw_image(context, rect(0.0, 0.0, size.width.to_f64(), size.height.to_f64()), image)
+        C.release(context)
+    }
+    C.release(space)
+    let _ = Cocoa.unlock(surface, 0, 0)
+}
+
+// Animations.
+
+/// The names under which formats have the timing of their frames.
+priv const FILMS: [str; 5] = ["{GIF}", "{PNG}", "{WebP}", "{HEICS}", "{AVIS}"]
+
+/// What a format says about its animation.
+priv fn film_properties(properties: Id) -> Option<Id> needs { Cocoa } {
+    for name in FILMS { if Cocoa.object_for_key(properties, string(name)) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// How long a frame stays in milliseconds, or `.None` if it is no frame of an animation.
+priv fn delay_of(source: Id, frame: u64) -> Option<u64> needs { Imaging } {
+    let properties = C.image_properties(source, frame, .None)?
+    defer C.release(properties)
+    let film = film_properties(properties)?
+    let seconds = if real(film, "UnclampedDelayTime") is .Some(seconds) { seconds } else { real(film, "DelayTime")? }
+    .Some((seconds.clamp(0.0, 3600.0) * 1000.0).round().to_u64())
+}
+
+/// Opens an animation, with its first frame in the first surface.
+priv fn film_open(path: str) -> Option<OpenFilm> needs { Imaging, std.Unsafe } {
+    let source = source_of(path, .None)?
+    let about = about_of(source, app.Origin { path: path.clone() })
+    let delays: Vec<u64> = []
+    for frame in 0..C.image_count(source) { delays.push(delay_of(source, frame) ?? 0) }
+    let loops: u64 = 0
+    if C.file_properties(source, .None) is .Some(properties) {
+        if film_properties(properties) is .Some(film) && integer(film, "LoopCount") is .Some(count) { loops = count }
+        C.release(properties)
+    }
+    let surfaces: Vec<u64> = []
+    if about is .Some(about) {
+        for _ in 0..film.SURFACES { if surface_new(about.full) is .Some(surface) { surfaces.push(surface.raw) } }
+    }
+    if surfaces.len() == film.SURFACES && film_draw(source, 0, Id { raw: surfaces[0] }) { return .Some(OpenFilm { source, surfaces, delays, loops }) }
+    for raw in surfaces { Cocoa.release(Id { raw }) }
+    C.release(source)
+    .None
+}
+
+/// Draws a frame as it is on screen, with what remains of the ones before.
+priv fn film_draw(source: Id, frame: u64, surface: Id) -> bool needs { Cocoa, Constants, C, std.Unsafe } {
+    let no = Cocoa.number_bool(Cocoa.ns_number(), false)
+    let .Some(image) = C.image_at(source, frame, dictionary([(Constants.should_cache().read(), no)])) else { return false }
+    let size = loader.Size { width: Cocoa.surface_width(surface).to_u64(), height: Cocoa.surface_height(surface).to_u64() }
+    draw(image, surface, size)
+    C.release(image)
+    true
+}
+
+// What a file says about itself.
+
+priv fn integer(dictionary: Id, key: str) -> Option<u64> needs { Cocoa } {
+    let value = Cocoa.integer_value(Cocoa.object_for_key(dictionary, string(key))?)
+    if value < 0 { .None } else { .Some(value.to_u64()) }
+}
+
+priv fn real(dictionary: Id, key: str) -> Option<f64> needs { Cocoa } {
+    let value = Cocoa.double_value(Cocoa.object_for_key(dictionary, string(key))?)
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+priv fn text_at(dictionary: Id, key: str) -> str needs { Cocoa } { if Cocoa.object_for_key(dictionary, string(key)) is .Some(found) { text_of(found) } else { "" } }
+
+/// Everything about a page but the size it is decoded to.
+priv fn about_of(source: Id, origin: app.Origin) -> Option<loader.About> needs { Imaging } {
+    let count = C.image_count(source)
+    if origin.page >= count { return .None }
+    let properties = C.image_properties(source, origin.page, .None)?
+    defer C.release(properties)
+    let width = integer(properties, "PixelWidth")?
+    let height = integer(properties, "PixelHeight")?
+    if width == 0 || height == 0 || width > PIXELS_MAX || height > PIXELS_MAX || width * height > PIXELS_MAX { return .None }
+    // Orientations from 5 on are a quarter turn away from upright.
+    let turned = (integer(properties, "Orientation") ?? 1) >= 5
+    let full = if turned { loader.Size { width: height, height: width } } else { loader.Size { width, height } }
+    let about = loader.About { size: full, full, format: format_of(source, origin.path), details: details_of(properties) }
+    if count > 1 && delay_of(source, 0).is_some() { about.frames = count } else { about.pages = count }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(origin.path))).ok() is .Some(stat) {
+        about.bytes = stat.len
+        about.changed = stat.modified.ns
+    }
+    .Some(about)
+}
+
+/// `JPEG` for `public.jpeg`, and `CR2` for `com.canon.cr2-raw-image`.
+priv fn format_of(source: Id, path: str) -> str needs { Cocoa, C } {
+    let .Some(type_name) = C.image_type(source) else { return "" }
+    let name = folder.extension_of(text_of(type_name))
+    if name == "bmp" && folder.extension_of(path) == "qoi" { return "QOI" }
+    for ending in ["-image", "-raw"] { if name.ends_with(ending) { name = name[..name.len() - ending.len()].clone() } }
+    std.text.ascii_upper_str(name)
+}
+
+priv fn details_of(properties: Id) -> str needs { Cocoa } {
+    let f = details.Fields { orientation: integer(properties, "Orientation"), profile: text_at(properties, "ProfileName") }
+    if Cocoa.object_for_key(properties, string("{TIFF}")) is .Some(tiff) {
+        f.make = text_at(tiff, "Make")
+        f.model = text_at(tiff, "Model")
+        f.software = text_at(tiff, "Software")
+        f.date = text_at(tiff, "DateTime")
+    }
+    if Cocoa.object_for_key(properties, string("{Exif}")) is .Some(exif) {
+        f.lens = text_at(exif, "LensModel")
+        if Cocoa.object_for_key(exif, string("DateTimeOriginal")) is .Some(date) { f.date = text_of(date) }
+        f.exposure = real(exif, "ExposureTime")
+        f.aperture = real(exif, "FNumber")
+        f.focal_length = real(exif, "FocalLength")
+        f.flash = integer(exif, "Flash")
+        f.color_space = integer(exif, "ColorSpace")
+        f.width = integer(exif, "PixelXDimension")
+        f.height = integer(exif, "PixelYDimension")
+        if Cocoa.object_for_key(exif, string("ISOSpeedRatings")) is .Some(ratings) && Cocoa.first_object(ratings) is .Some(rating) { f.iso = .Some(Cocoa.integer_value(rating).to_u64()) }
+    }
+    if Cocoa.object_for_key(properties, string("{GPS}")) is .Some(gps) {
+        f.latitude = signed(gps, "Latitude", "S")
+        f.longitude = signed(gps, "Longitude", "W")
+    }
+    details.text(f)
+}
+
+/// Degrees, below zero on the `negative` side.
+priv fn signed(gps: Id, key: str, negative: str) -> Option<f64> needs { Cocoa } {
+    let value = real(gps, key)?
+    .Some(if text_at(gps, "${key}Ref") == negative { -value } else { value })
+}

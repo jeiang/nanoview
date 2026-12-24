@@ -1,0 +1,58 @@
+/// Starting the app.
+///
+/// The first picture is decoded while AppKit starts, which takes longer than anything else here.
+namespace mac
+
+pub fn main() {
+    provide { Live, std.sys.SystemEnv, std.Unsafe } {
+        let _ = Runtime.pool_push()
+        let files: Vec<str> = []
+        for argument in std.os.args() { if !argument.starts_with("--") { files.push(argument.clone()) } }
+        let state = app.State.new("${std.os.env("HOME") ?? ""}/Library/Application Support/nanoview")
+        if state.settings.single_instance && hand_over(files) { return state.close() }
+        let options = state.settings
+        let w = Window.new(move state)
+        w.send(.Resized(measure_display()))
+        if !files.is_empty() { w.send(.Open(files)) }
+
+        let application = Cocoa.shared_application(Cocoa.ns_application())
+        // AppKit would open the arguments once more.
+        Cocoa.register_defaults(Cocoa.standard_user_defaults(Cocoa.ns_user_defaults()), dictionary([(string("NSTreatUnknownArgumentsAsOpen"), string("NO"))]))
+        let activation_policy_regular: i64 = 0
+        let _ = Cocoa.set_activation_policy(application, activation_policy_regular)
+        let view = w.build(options)
+        if w.measure() is .Some(window) { w.send(.Resized(window)) }
+        Cocoa.set_delegate(application, .Some(view))
+        w.menu_bar(application)
+        Cocoa.run(application)
+    }
+}
+
+/// The main display, before AppKit is there to ask.
+priv fn measure_display() -> app.Window needs { C } {
+    let window = app.Window { width: WIDTH, height: HEIGHT }
+    let .Some(mode) = C.display_mode(C.main_display()) else { return window }
+    window.screen_width = C.mode_width(mode).to_f64()
+    window.screen_height = C.mode_height(mode).to_f64()
+    window.density = C.mode_pixel_width(mode).to_f64() / window.screen_width
+    C.release(mode)
+    window
+}
+
+/// Gives the files to the nanoview that runs already. Answers whether there is one.
+priv fn hand_over(files: [str]) -> bool needs { Cocoa, std.sys.Fs } {
+    let bundle = Cocoa.main_bundle(Cocoa.ns_bundle())
+    let .Some(identifier) = Cocoa.bundle_identifier(bundle) else { return false }
+    let running = Cocoa.running_applications(Cocoa.ns_running_application(), identifier)
+    let this = Cocoa.current_application(Cocoa.ns_running_application())
+    for i in 0..Cocoa.count(running) {
+        let other = Cocoa.object_at(running, i)
+        if Cocoa.is_equal(other, this) { continue }
+        let paths: Vec<str> = []
+        for file in files { paths.push(std.sys.Fs.resolve(file) ?? file.clone()) }
+        if paths.is_empty() { return Cocoa.activate_with(other, 0) }
+        // The call that AppKit has instead does not wait for the files to arrive, and this process ends at once.
+        return Cocoa.open_urls_with(Cocoa.shared_workspace(Cocoa.ns_workspace()), urls_of(paths), identifier, 0, .None, .None)
+    }
+    false
+}

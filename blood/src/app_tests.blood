@@ -425,7 +425,7 @@ test "pasting opens files, or text that names files, or a picture" {
             assert does(mut s, action).is_empty() && s.scene().message == "This picture is not a file"
         }
         let _ = does(mut s, .Next)
-        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "", name: "Clipboard.png" }]
+        assert does(mut s, .SaveFrame) == [Effect.SaveAs { origin: Origin { path: "" }, dir: "", name: "Clipboard.png" }]
         end(s)
     }
 }
@@ -540,9 +540,7 @@ test "an animation shows each frame for its time, and ends when it has played of
         let _ = does(mut s, .NextFrame)
         let _ = does(mut s, .NextFrame)
         assert s.scene().info[0] == "film.gif · 60×40 · 100% · 2/2 · frame 3/3, paused"
-        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "/p", name: "film frame 3.png" }]
-        s.handle(.SaveTo("/x.png"))
-        assert run(mut s) == [Effect.Save { origin: Origin { path: "/p/film.gif", page: 2 }, target: "/x.png" }]
+        assert does(mut s, .SaveFrame) == [Effect.SaveAs { origin: Origin { path: "/p/film.gif", page: 2 }, dir: "/p", name: "film frame 3.png" }]
         let _ = does(mut s, .Slower)
         assert s.scene().message == "Speed 75%"
         // Away from it and back, it starts over.
@@ -577,7 +575,7 @@ test "pages turn and stop at the ends" {
         assert s.scene().message == "Page 3 of 3" && s.scene().title.starts_with("pages.tiff (2/2) · 3000×3000")
         let _ = does(mut s, .NextPage)
         assert s.page == 2
-        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "/p", name: "pages page 3.png" }]
+        assert does(mut s, .SaveFrame) == [Effect.SaveAs { origin: Origin { path: "/p/pages.tiff", page: 2 }, dir: "/p", name: "pages page 3.png" }]
         let _ = does(mut s, .Next)
         let _ = does(mut s, .NextPage)
         assert s.scene().message == "Single page"
