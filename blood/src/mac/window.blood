@@ -227,9 +227,8 @@ pub fn Window.build(w: Window, options: settings.Settings) -> Id needs { Mac, st
     payload_set(view, w.raw)
     Cocoa.set_wants_layer(view, true)
     // The layers of the picture have a view of their own below the ones with text.
-    let stage = Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_view()), size)
+    let stage = Cocoa.init_frame(Cocoa.alloc(stage_class()), size)
     let root = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
-    Cocoa.set_geometry_flipped(root, true)
     Cocoa.set_layer(stage, root)
     Cocoa.set_wants_layer(stage, true)
     Cocoa.set_autoresizing_mask(stage, WIDTH_SIZABLE | HEIGHT_SIZABLE)
@@ -238,8 +237,6 @@ pub fn Window.build(w: Window, options: settings.Settings) -> Id needs { Mac, st
     Cocoa.add_subview(view, stage)
     let checkers = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
     Cocoa.set_masks_to_bounds(checkers, true)
-    // The root's flip does not reach the layer of the squares.
-    Cocoa.set_geometry_flipped(checkers, true)
     Cocoa.add_sublayer(root, checkers)
     let picture = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
     // The surface is often larger than it is shown.
@@ -349,7 +346,7 @@ pub fn Window.place(w: Window, picture: Option<app.Placement>) needs { Cocoa, Co
     Cocoa.commit(Cocoa.ca_transaction())
 }
 
-/// A turn to the right, and then the mirrors. Below a layer with flipped geometry, transforms still count y upward.
+/// A turn to the right, and then the mirrors.
 priv fn transform_of(p: app.Placement) -> Transform {
     let (cosine, sine): (f64, f64) = match p.turns % 4 {
         0 => (1.0, 0.0)
@@ -359,7 +356,7 @@ priv fn transform_of(p: app.Placement) -> Transform {
     }
     let across = if p.mirror { -1.0 } else { 1.0 }
     let down = if p.flip { -1.0 } else { 1.0 }
-    Transform { a: across * cosine, b: -down * sine, c: across * sine, d: down * cosine }
+    Transform { a: across * cosine, b: down * sine, c: -across * sine, d: down * cosine }
 }
 
 /// The layer of the checkerboard: a picture with one pixel for each square.

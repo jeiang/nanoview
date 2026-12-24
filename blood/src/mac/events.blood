@@ -29,6 +29,13 @@ pub extern service Callbacks {
     @c_symbol("nanoview_menu_update") fn menu_update() -> std.ffi.CFn<fn(Id, Selector, Id)>
 }
 
+/// The view that holds the layers of the picture. AppKit makes a layer count y from the top only if its view does.
+priv fn stage_class() -> Id needs { Runtime, Cocoa, Callbacks } {
+    class_define(c"NanoviewStage", Cocoa.ns_view(), [
+        Method { name: c"isFlipped", types: c"B@:", implementation: Callbacks.yes().raw() }
+    ])
+}
+
 priv fn view_class() -> Id needs { Runtime, Cocoa, Callbacks } {
     let action = c"v@:@"
     let question = c"B@:@"
