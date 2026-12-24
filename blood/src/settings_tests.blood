@@ -73,8 +73,12 @@ test "the file is found in its directory, and one that is too long is refused" {
         std.sys.Fs.make_dir_all("/config")?
         std.sys.write_text("/config/settings.conf", "loop = false")?
         assert load("/config", mut s, mut keys).is_none() && !s.wraps
-        std.sys.write_text("/config/settings.conf", std.text.repeat(" ", 16385))?
-        assert load("/config", mut s, mut keys) == .Some(Problem { line: 0, reason: .TooLong })
+        std.sys.write_text("/config/settings.conf", std.text.repeat(" ", 16384))?
+        assert load("/config", mut s, mut keys).is_none()
+        for length in [16385u64, 100_000] {
+            std.sys.write_text("/config/settings.conf", std.text.repeat(" ", length))?
+            assert load("/config", mut s, mut keys) == .Some(Problem { line: 0, reason: .TooLong })
+        }
     }
 }
 

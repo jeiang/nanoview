@@ -162,9 +162,9 @@ priv const MESSAGE_NS: u64 = 4_000_000_000
 /// How many pictures are decoded early in the direction in which the user steps, and in the other one.
 priv const AHEAD: u64 = 15
 priv const BEHIND: u64 = 5
-/// The same for a picture that was opened: most are looked at alone.
-priv const AHEAD_AT_REST: u64 = 2
-priv const BEHIND_AT_REST: u64 = 1
+/// The same for a picture that was opened, since most are looked at alone, and while memory is short.
+priv const AHEAD_NEAR: u64 = 2
+priv const BEHIND_NEAR: u64 = 1
 
 /// Reads the settings and the recent list from `config_dir`.
 pub fn State.new(config_dir: str) -> State needs { World } {
@@ -433,12 +433,12 @@ priv fn State.missing(s: State) -> Option<loader.Key> {
 }
 
 /// The pictures around the shown one, those that a step reaches first at the front.
-priv fn State.neighbors(s: State) -> Vec<loader.Key> {
+priv fn State.neighbors(s: State) -> Vec<loader.Key> needs { loader.Surfaces } {
     let keys: Vec<loader.Key> = []
     let .Some(index) = s.index else { return keys }
     let count = s.folder.len()
     let places: Vec<u64> = [index]
-    let (ahead, behind) = if s.heads_forward.is_some() { (AHEAD, BEHIND) } else { (AHEAD_AT_REST, BEHIND_AT_REST) }
+    let (ahead, behind) = if s.heads_forward.is_some() && !loader.Surfaces.is_short() { (AHEAD, BEHIND) } else { (AHEAD_NEAR, BEHIND_NEAR) }
     for distance in 1..=ahead {
         let after = (index + distance) % count
         let before = (index + count - distance % count) % count
@@ -468,7 +468,9 @@ priv fn State.settle(mut s: State) needs { World } {
         let wants: Vec<loader.Key> = if missing is .Some(key) { [key.clone()] } else { [] }
         let urgent = wants.len()
         if s.status != .Empty { wants.append_move(s.neighbors()) }
-        s.loader.want(wants, urgent, s.bounds())
+        // Who steps on needs the nearest ones for sure.
+        let held = if s.heads_forward.is_some() { urgent + AHEAD_NEAR + BEHIND_NEAR } else { urgent }
+        s.loader.want(wants, urgent, held, s.bounds())
         // What left the screen can be next to the new picture, or be wanted again.
         while left.try_pop() is .Some(shown) {
             let Shown { key, picture } = move shown

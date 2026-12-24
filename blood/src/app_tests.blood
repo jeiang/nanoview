@@ -177,10 +177,11 @@ test "a neighbor is on screen at once, and only it" {
     provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
         add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg"])
         let s = viewer("", "/p/1.jpg")
+        assert loader.Bank.held() == 1
         s.handle(.Perform(.Next))
         assert s.status == .Shown && s.shown is .Some(shown) && shown.key.path == "/p/2.jpg"
-        // Only the picture on screen cannot be taken by the system.
-        assert loader.Bank.held() == 1 && loader.Bank.count() == 3
+        // While the user steps, the system can take neither it nor the nearest others.
+        assert loader.Bank.held() == 3 && loader.Bank.count() == 3
         let _ = run(mut s)
         end(s)
     }
@@ -199,6 +200,23 @@ test "one picture gets few neighbors, and a step gets many more in its direction
                 s.handle(.Perform(action))
                 assert s.status == .Shown
             }
+            let _ = run(mut s)
+        }
+        end(s)
+    }
+}
+
+test "when memory is short, only the nearest pictures are decoded, and they are there for each step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        for i in 10..60 { add(["/p/$i.jpg"]) }
+        loader.Bank.set_short(true)
+        let s = viewer("", "/p/30.jpg")
+        let _ = does(mut s, .Next)
+        for _ in 0..10 {
+            assert loader.Bank.count() == 4
+            loader.Bank.purge()
+            s.handle(.Perform(.Next))
+            assert s.status == .Shown
             let _ = run(mut s)
         }
         end(s)
@@ -637,7 +655,7 @@ test "whatever happens in whatever order, the window comes to rest with what was
                 0 => s.handle(.Open([paths[t.pick(9)].clone()]))
                 1 => s.handle(.Deliver([paths[t.pick(9)].clone(), paths[t.pick(9)].clone()]))
                 2 => if t.bool() { add([paths[t.pick(8)].clone()]) } else { remove(paths[t.pick(8)]) }
-                3 => loader.Bank.purge()
+                3 => if t.bool() { loader.Bank.purge() } else { loader.Bank.set_short(t.bool()) }
                 4 => {
                     std.sys.Clock.TestControl.advance(std.time.Duration { ns: t.pick(3000).to_i64() * 1_000_000 })
                     s.handle(.Tick)
@@ -650,7 +668,7 @@ test "whatever happens in whatever order, the window comes to rest with what was
             }
             for effect in std.mem.take(mut s.effects) { if effect is .Decode { .. } || effect is .OpenFilm { .. } || effect is .DecodeFrame { .. } { pending.push(effect.clone()) } }
             // The system may take all but the picture on screen and the film.
-            assert loader.Bank.held() <= 2 + film.SURFACES
+            assert loader.Bank.held() <= 5 + film.SURFACES
             assert s.scene().picture.is_some() || s.status != .Shown
             assert s.wake() is .Some(at) && at == 0 || s.status != .Loading || !pending.is_empty()
         }

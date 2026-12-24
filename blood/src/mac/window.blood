@@ -182,7 +182,8 @@ pub fn Window.carry_out(w: Window, effect: app.Effect) needs { Desktop, std.Unsa
         .StopAsking => if ui.field is .Some(field) && ui.window is .Some(window) && ui.view is .Some(view) {
             w.change { mut ui => ui.field = .None }
             Cocoa.remove_from_superview(field)
-            Cocoa.release(field)
+            // This can come from a callback of the field itself.
+            let _ = Cocoa.autorelease(field)
             let _ = Cocoa.make_first_responder(window, view)
         }
         .OpenWindow(files) => if Cocoa.bundle_url(Cocoa.main_bundle(Cocoa.ns_bundle())) is .Some(bundle) {

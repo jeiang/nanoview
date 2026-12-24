@@ -10,12 +10,14 @@ pub service Bank {
     fn held() -> u64;
     /// The system takes the pixels of all that are lent.
     fn purge();
+    /// Makes memory short, or ends that.
+    fn set_short(is_short: bool);
 }
 
 @derive(Copy)
 priv struct Coin { raw: u64, lent: bool = false, gone: bool = false }
 
-priv struct Vault { coins: Vec<Coin>, minted: u64 }
+priv struct Vault { coins: Vec<Coin>, minted: u64, is_short: bool = false }
 
 priv fn Vault.at(v: Vault, raw: u64) -> u64 { v.coins.find_index({ coin => coin.raw == raw }) ?? 999_999 }
 
@@ -37,6 +39,8 @@ pub layer Surfaces.Counted(): Surfaces, Bank {
             v.coins.truncate(v.coins.len() - 1)
         }
     }
+    fn is_short() -> bool { std.sync.Shared.with_mutex(vault) { mut v => v.is_short } }
+    fn set_short(is_short: bool) { std.sync.Shared.with_mutex(vault) { mut v => v.is_short = is_short } }
     fn mint() -> u64 {
         std.sync.Shared.with_mutex(vault) { mut v =>
             v.minted += 1
@@ -77,7 +81,7 @@ test "a picture is reduced to fit, and never enlarged" {
 test "the shown picture comes first, then its neighbors one by one, and a step finds the next one there" {
     provide { Surfaces.Counted } {
         let l = Loader.new()
-        l.want(keys([5, 6, 4, 7]), 1, SCREEN)
+        l.want(keys([5, 6, 4, 7]), 1, 0, SCREEN)
         let .Some(first) = l.next() else { assert false; l.close(); return }
         assert first.key.path == "/5" && first.urgent && l.next().is_none()
         l.finish(first.ticket, .Some(picture_for(first)))
@@ -89,7 +93,7 @@ test "the shown picture comes first, then its neighbors one by one, and a step f
         }
         assert order == "/6/4/7" && Bank.count() == 4 && Bank.held() == 0
         // One step on: the picture at the far end goes.
-        l.want(keys([6, 7, 5]), 1, SCREEN)
+        l.want(keys([6, 7, 5]), 1, 0, SCREEN)
         assert l.next().is_none() && Bank.count() == 3
         let taken = l.take(Key { path: "/6" })
         assert taken.is_some() && Bank.held() == 1
@@ -102,7 +106,7 @@ test "the shown picture comes first, then its neighbors one by one, and a step f
 test "a picture that the system took is decoded again" {
     provide { Surfaces.Counted } {
         let l = Loader.new()
-        l.want(keys([1]), 1, SCREEN)
+        l.want(keys([1]), 1, 0, SCREEN)
         if l.next() is .Some(job) { l.finish(job.ticket, .Some(picture_for(job))) }
         Bank.purge()
         let taken = l.take(Key { path: "/1" })
@@ -113,14 +117,29 @@ test "a picture that the system took is decoded again" {
     }
 }
 
+test "the system may not take the pictures that are needed next" {
+    provide { Surfaces.Counted } {
+        let l = Loader.new()
+        l.want(keys([1, 2, 3, 4]), 0, 2, SCREEN)
+        while l.next() is .Some(job) { l.finish(job.ticket, .Some(picture_for(job))) }
+        assert Bank.count() == 4 && Bank.held() == 2
+        Bank.purge()
+        // 3 is needed next now. It is gone, so it is decoded again, and 1 can wait.
+        l.want(keys([2, 3, 1]), 0, 2, SCREEN)
+        assert Bank.held() == 1 && l.next() is .Some(job) && job.key.path == "/3"
+        l.close()
+        assert Bank.count() == 0
+    }
+}
+
 test "a larger screen decodes again, and a smaller one keeps what is there" {
     provide { Surfaces.Counted } {
         let l = Loader.new()
-        l.want(keys([1]), 1, SCREEN)
+        l.want(keys([1]), 1, 0, SCREEN)
         if l.next() is .Some(job) { l.finish(job.ticket, .Some(picture_for(job))) }
-        l.want(keys([1]), 1, Size { width: 500, height: 500 })
+        l.want(keys([1]), 1, 0, Size { width: 500, height: 500 })
         assert l.next().is_none() && Bank.count() == 1
-        l.want(keys([1]), 1, Size { width: 2000, height: 2000 })
+        l.want(keys([1]), 1, 0, Size { width: 2000, height: 2000 })
         assert Bank.count() == 0 && l.next().is_some()
         l.close()
     }
@@ -139,11 +158,11 @@ test "in any order of events no surface is lost, and in the end everything wante
                     let first = t.pick(6)
                     wants = keys([first, first + 1, first + 2, first + 3])
                     if t.bool() { wants[0].whole = true }
-                    l.want(wants.clone(), 1, screen)
+                    l.want(wants.clone(), 1, 0, screen)
                 }
                 2 => {
                     screen = Size { width: 200 + t.pick(3) * 900, height: 1000 }
-                    l.want(wants.clone(), 1, screen)
+                    l.want(wants.clone(), 1, 0, screen)
                 }
                 3 => Bank.purge()
                 4 => if !wants.is_empty() {

@@ -69,10 +69,15 @@ priv const SIZE_MAX: u64 = 16 * 1024
 /// Reads settings.conf in `dir`, if there is one, and answers the first thing that is wrong with it.
 pub fn load(dir: str, mut s: Settings, mut keys: keymap.Keymap) -> Option<Problem> needs { std.sys.Fs } {
     let path = std.path.join(dir, "settings.conf")
-    let read = try std.sys.Fs.read_regular_bounded(path, SIZE_MAX + 1)
+    let read = try std.sys.Fs.read_regular_bounded(path, SIZE_MAX)
     match read {
-        .Ok(bytes) => if bytes.len() > SIZE_MAX { .Some(Problem { line: 0, reason: .TooLong }) } else { parse(std.text.from_utf8_lossy(bytes), mut s, mut keys) }
-        .Err(e) => if e.kind is .NotFound { .None } else { .Some(Problem { line: 0, reason: .Unreadable }) }
+        .Ok(bytes) => parse(std.text.from_utf8_lossy(bytes), mut s, mut keys)
+        .Err(e) => match e.kind {
+            .NotFound => .None
+            // This is how it refuses a longer file.
+            .Invalid => .Some(Problem { line: 0, reason: .TooLong })
+            _ => .Some(Problem { line: 0, reason: .Unreadable })
+        }
     }
 }
 

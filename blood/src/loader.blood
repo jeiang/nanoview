@@ -15,6 +15,8 @@ pub service Surfaces {
     fn claim(raw: u64) -> bool;
     /// Frees any `Handle`.
     fn free(raw: u64);
+    /// Whether the system is short of memory, and takes what it is lent at once.
+    fn is_short() -> bool;
 }
 
 pub fn Handle.new(raw: u64) -> Handle { Handle { raw } }
@@ -91,7 +93,7 @@ pub struct Job { ticket: u64, key: Key, bounds: Size, urgent: bool }
 
 priv linear enum Content { Loading, Failed, Ready(Picture) }
 
-priv linear struct Slot { key: Key, ticket: u64, content: Content }
+priv linear struct Slot { key: Key, ticket: u64, content: Content, is_lent: bool = false }
 
 priv fn Slot.free(move s: Slot) needs { Surfaces } {
     let Slot { content, .. } = move s
@@ -106,6 +108,8 @@ pub linear struct Loader {
     priv wants: Vec<Key>
     /// How many of the first `wants` the screen waits for.
     priv urgent: u64
+    /// How many of the first `wants` the system may not take.
+    priv held: u64
     priv bounds: Size
     /// The tickets of the jobs that run: at most one that is urgent and one that is not.
     priv now: Option<u64>
@@ -117,7 +121,7 @@ pub linear struct Loader {
 pub const BYTES_MAX: u64 = 512 * 1024 * 1024
 
 pub fn Loader.new() -> Loader {
-    Loader { slots: Vec.new_linear<Slot>(), wants: [], urgent: 0, bounds: Size { width: 1, height: 1 }, now: .None, ahead: .None, tickets: 0 }
+    Loader { slots: Vec.new_linear<Slot>(), wants: [], urgent: 0, held: 0, bounds: Size { width: 1, height: 1 }, now: .None, ahead: .None, tickets: 0 }
 }
 
 pub fn Loader.close(move l: Loader) needs { Surfaces } {
@@ -126,10 +130,11 @@ pub fn Loader.close(move l: Loader) needs { Surfaces } {
 }
 
 /// Says what is wanted from now on, and what room the screen has for it. The first `urgent` are for the screen, and the
-/// others are to be there when they are needed.
-pub fn Loader.want(mut l: Loader, move wants: Vec<Key>, urgent: u64, bounds: Size) needs { Surfaces } {
+/// others are to be there when they are needed. The system may take all but the first `held` when it is short of memory.
+pub fn Loader.want(mut l: Loader, move wants: Vec<Key>, urgent: u64, held: u64, bounds: Size) needs { Surfaces } {
     l.wants = wants
     l.urgent = urgent
+    l.held = held
     l.bounds = bounds
     let i: u64 = 0
     while i < l.slots.len() {
@@ -140,6 +145,25 @@ pub fn Loader.want(mut l: Loader, move wants: Vec<Key>, urgent: u64, bounds: Siz
             .Ready(picture) => l.wants.contains(l.slots[i].key) && l.suits(l.slots[i].key, picture)
         }
         if keep { i += 1 } else if l.slots.try_remove(i) is .Some(slot) { slot.free() }
+    }
+    l.lend_far()
+}
+
+/// Lends the pictures that can wait, and claims the others. Drops those that the system took.
+priv fn Loader.lend_far(mut l: Loader) needs { Surfaces } {
+    let i: u64 = 0
+    while i < l.slots.len() {
+        let is_lent = l.slots[i].is_lent
+        let is_far = !(l.wants.find_index({ want => want == l.slots[i].key }) is .Some(place) && place < l.held)
+        let raw: Option<u64> = if l.slots[i].content is .Ready(picture) { Option.Some(picture.raw()) } else { Option.None }
+        if raw is .Some(surface) && is_far != is_lent {
+            if is_far { Surfaces.lend(surface) } else if !Surfaces.claim(surface) {
+                if l.slots.try_remove(i) is .Some(slot) { slot.free() }
+                continue
+            }
+            l.slots[i].is_lent = is_far
+        }
+        i += 1
     }
 }
 
@@ -192,8 +216,8 @@ pub fn Loader.finish(mut l: Loader, ticket: u64, move decoded: Option<Picture>) 
         .Some(picture) => {
             // The room on the screen can have changed while it was decoded.
             if wanted && l.suits(l.slots[i].key, picture) {
-                Surfaces.lend(picture.surface.raw)
                 l.set(i, .Ready(picture))
+                l.lend_far()
                 return
             }
             picture.free()
@@ -216,10 +240,10 @@ pub fn Loader.take(mut l: Loader, key: Key) -> Option<Picture> needs { Surfaces 
     let i = l.find(key)?
     if !(l.slots[i].content is .Ready(_)) { return .None }
     let .Some(slot) = l.slots.try_remove(i) else { return .None }
-    let Slot { content, .. } = move slot
+    let Slot { content, is_lent, .. } = move slot
     match move content {
         .Ready(picture) => {
-            if Surfaces.claim(picture.surface.raw) { return .Some(picture) }
+            if !is_lent || Surfaces.claim(picture.surface.raw) { return .Some(picture) }
             picture.free()
             .None
         }
@@ -230,8 +254,8 @@ pub fn Loader.take(mut l: Loader, key: Key) -> Option<Picture> needs { Surfaces 
 /// Takes back a picture that was shown. It stays if it is wanted.
 pub fn Loader.give(mut l: Loader, key: Key, move picture: Picture) needs { Surfaces } {
     if l.wants.contains(key) && l.find(key).is_none() && l.suits(key, picture) {
-        Surfaces.lend(picture.surface.raw)
         l.slots.push_linear(Slot { key: key.clone(), ticket: 0, content: .Ready(picture) })
+        l.lend_far()
     } else { picture.free() }
 }
 

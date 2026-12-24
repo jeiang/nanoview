@@ -317,6 +317,7 @@ pub extern service C {
     fn set_interpolation_quality(context: Id, quality: i32) = "CGContextSetInterpolationQuality"
     fn retain(object: Id) -> Id = "CFRetain"
     fn release(object: Id) = "CFRelease"
+    fn system_value(name: std.ffi.CStr, mut value: u32, mut size: u64, new: Option<Id>, new_size: u64) -> i32 = "sysctlbyname"
     fn main_display() -> u32 = "CGMainDisplayID"
     fn display_mode(display: u32) -> Option<Id> = "CGDisplayCopyDisplayMode"
     fn mode_width(mode: Id) -> u64 = "CGDisplayModeGetWidth"

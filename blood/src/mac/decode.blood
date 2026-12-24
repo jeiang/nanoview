@@ -9,7 +9,7 @@ priv const WHOLE_PIXELS_MAX: u64 = 64_000_000
 priv const SIDE_MAX: u64 = 16_384
 
 /// Surfaces of the system. Those that are lent it may take when it is short of memory.
-pub layer SystemSurfaces: loader.Surfaces needs { Cocoa } {
+pub layer SystemSurfaces: loader.Surfaces needs { Cocoa, C } {
     fn lend(raw: u64) {
         let old: u32 = 0
         let _ = Cocoa.set_purgeable(Id { raw }, VOLATILE, mut old)
@@ -19,6 +19,12 @@ pub layer SystemSurfaces: loader.Surfaces needs { Cocoa } {
         Cocoa.set_purgeable(Id { raw }, NON_VOLATILE, mut old) == 0 && old != EMPTY
     }
     fn free(raw: u64) { Cocoa.release(Id { raw }) }
+    fn is_short() -> bool {
+        let level: u32 = 0
+        let size: u64 = 4
+        let normal: u32 = 1
+        C.system_value(c"kern.memorystatus_vm_pressure_level", mut level, mut size, .None, 0) == 0 && level > normal
+    }
 }
 
 priv const NON_VOLATILE: u32 = 0
@@ -116,7 +122,7 @@ priv fn source_of(path: str, pasted: Option<Id>) -> Option<Id> needs { Imaging }
         return checked(source?)
     }
     if checked(C.image_source_url(url_of(path), .None)?) is .Some(source) { return .Some(source) }
-    let bmp = qoi.to_bmp((try std.sys.Fs.read(path)).ok()?)?
+    let bmp = qoi.read(path)?
     checked(C.image_source_data(Cocoa.data_with_bytes(Cocoa.ns_data(), bmp, bmp.len()), .None)?)
 }
 

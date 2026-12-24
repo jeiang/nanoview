@@ -7,6 +7,24 @@ priv const PIXELS_MAX: u64 = 64_000_000
 /// A BMP file header, and the version 4 header that has a mask for alpha.
 priv const HEADER: u64 = 14 + 108
 
+/// As much as the Zig app reads of a file.
+priv const FILE_MAX: u64 = 256 * 1024 * 1024
+
+/// Reads a QOI file as BMP. Of any other file, which can be of any size, it reads the first bytes only.
+pub fn read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !has_magic(path) { return .None }
+    to_bmp((try std.sys.Fs.read_regular_bounded(path, FILE_MAX)).ok()?)
+}
+
+priv fn has_magic(path: str) -> bool needs { std.sys.Fs } {
+    // Opened like this, a pipe that nobody writes to does not block.
+    let .Ok(file) = try std.sys.Fs.open(path, .ReadNonBlock) else { return false }
+    let start = std.bytes.Bytes.new()
+    let length = std.sys.Fs.read_at(file, 0, 4, mut start) ?? 0
+    std.sys.Fs.close(file) ?? ()
+    length == 4 && std.bytes.load_u32_be(start.view_of(), 0) == MAGIC
+}
+
 /// The picture as a BMP file, or `.None` if the bytes are not a whole QOI file.
 pub fn to_bmp(file: [u8]) -> Option<Vec<u8>> {
     if file.len() < 14 || std.bytes.load_u32_be(file, 0) != MAGIC { return .None }

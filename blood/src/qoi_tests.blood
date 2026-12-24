@@ -16,6 +16,22 @@ test "each kind of chunk gives its pixels" {
     assert bmp.len() == HEADER + 32 && std.bytes.load_u32_le(bmp, 2).to_u64() == bmp.len()
 }
 
+test "of a file that is something else, only the start is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.test.TempDir.new()?
+        defer { folder.close() ?? () }
+        let path = std.path.join(folder.path(), "film.mov")
+        std.sys.Fs.write(path, std.bytes.of_str("not a QOI file")) ?? ()
+        // It takes no room on the disk, but to read it would take 64 GB of memory.
+        let file = std.sys.Fs.open(path, .ReadWrite)?
+        std.sys.Fs.truncate(file, 64 * 1024 * 1024 * 1024) ?? ()
+        std.sys.Fs.close(file) ?? ()
+        assert std.sys.Fs.stat(path)?.len == 64 * 1024 * 1024 * 1024 && read(path).is_none()
+        std.sys.Fs.write(path, std.slice.to_vec(FILE)) ?? ()
+        assert read(path) == to_bmp(FILE)
+    }
+}
+
 test "a file that is cut or is something else has no picture, and nothing traps" (seed: u64) {
     let t = std.tape.fresh(seed)
     for length in 0..27 { assert to_bmp(FILE[..length]).is_none() }
