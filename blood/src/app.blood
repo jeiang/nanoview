@@ -48,9 +48,8 @@ pub enum Effect {
     Decode { ticket: u64, origin: Origin, bounds: loader.Size, whole: bool, urgent: bool }
     /// Answered by `State.film_opened`.
     OpenFilm { ticket: u64, path: str }
-    /// Answered by `State.frame_arrived`.
-    DecodeFrame { ticket: u64, frame: u64, surface: u64 }
-    CloseFilm
+    /// Answered by `State.frame_arrived`. The source and the surface can be freed before that.
+    DecodeFrame { ticket: u64, source: u64, frame: u64, surface: u64 }
     Resize { width: f64, height: f64 }
     FullScreen(bool)
     AlwaysOnTop(bool)
@@ -233,11 +232,15 @@ pub fn State.decoded(mut s: State, ticket: u64, move picture: Option<loader.Pict
     s.settle()
 }
 
-/// An animation is open: three surfaces for its frames, with the first frame in the first one, and how long each frame stays.
-pub fn State.film_opened(mut s: State, ticket: u64, move surfaces: Vec<loader.Surface>, delays: Vec<u64>, loops: u64) needs { World } {
+/// An animation is open: what to decode it from, three surfaces for its frames, with the first frame in the first one, and
+/// how long each frame stays.
+pub fn State.film_opened(mut s: State, ticket: u64, move source: loader.Handle, move surfaces: Vec<loader.Handle>, delays: Vec<u64>, loops: u64) needs { World } {
     if s.film.ticket == ticket && surfaces.len_linear() == film.SURFACES && !delays.is_empty() {
-        s.film.start(move surfaces, delays, loops, std.sys.Clock.now(), s.speed)
-    } else { surfaces.drain_with { move surface => surface.free() } }
+        s.film.start(move source, move surfaces, delays, loops, std.sys.Clock.now(), s.speed)
+    } else {
+        source.free()
+        surfaces.drain_with { move surface => surface.free() }
+    }
     s.settle()
 }
 
@@ -488,7 +491,7 @@ priv fn State.go_on(mut s: State) needs { std.sys.Clock } {
     while s.loader.next() is .Some(job) {
         s.effects.push(.Decode { ticket: job.ticket, origin: Origin { path: job.key.path, page: job.key.page }, bounds: job.bounds, whole: job.key.whole, urgent: job.urgent })
     }
-    if s.film.next() is .Some((frame, surface)) { s.effects.push(.DecodeFrame { ticket: s.film.ticket, frame, surface }) }
+    if s.film.next() is .Some((source, frame, surface)) { s.effects.push(.DecodeFrame { ticket: s.film.ticket, source, frame, surface }) }
     let slides = s.slideshow && !s.trash_pending && !s.renaming && (s.status == .Shown || s.status == .Failed)
     if !slides { s.slide_at = .None } else if s.slide_at.is_none() { s.slide_at = .Some(std.sys.Clock.now() + s.settings.slideshow_seconds * 1_000_000_000) }
 }
@@ -554,11 +557,7 @@ priv fn State.start_film(mut s: State, about: loader.About) needs { World } {
     s.effects.push(.OpenFilm { ticket: s.tickets, path: s.path.clone() })
 }
 
-priv fn State.end_film(mut s: State) needs { World } {
-    if s.film.ticket == 0 { return }
-    s.film.reset(0)
-    s.effects.push(.CloseFilm)
-}
+priv fn State.end_film(mut s: State) needs { World } { if s.film.ticket != 0 { s.film.reset(0) } }
 
 /// Fits the picture again, for a new picture or a new turn, and with `resizes` the window to it.
 pub fn State.reset_viewport(mut s: State, resizes: bool) {

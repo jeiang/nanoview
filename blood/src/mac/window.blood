@@ -30,10 +30,11 @@ priv struct Ui {
     details: Option<Label> = .None
     hint: Option<Label> = .None
     field: Option<Id> = .None
-    /// The `CGImageSource` of the animation.
-    film: Option<Id> = .None
     /// The data of the picture that was on the clipboard.
     pasted: Option<Id> = .None
+    /// A picture is on its way to the clipboard, and what is to be copied after it.
+    is_copying: bool = false
+    copies_next: Option<app.Origin> = .None
     dragged_from: Option<Point> = .None
     wake: Option<u64> = .None
     is_visible: bool = false
@@ -80,16 +81,22 @@ pub fn Window.receive(w: Window, answer: Answer) needs { Desktop, std.Unsafe } {
     match answer {
         .Decoded { ticket, picture } => state.decoded(ticket, if picture is .Some(p) { .Some(loader.Picture.new(p.surface, p.about.clone())) } else { .None })
         .FilmOpened { ticket, film } => if film is .Some(film) {
-            w.film_set(.Some(film.source))
-            let surfaces = Vec.new_linear<loader.Surface>()
-            for raw in film.surfaces { surfaces.push_linear(loader.Surface.new(raw)) }
-            state.film_opened(ticket, surfaces, film.delays, film.loops)
+            let surfaces = Vec.new_linear<loader.Handle>()
+            for raw in film.surfaces { surfaces.push_linear(loader.Handle.new(raw)) }
+            state.film_opened(ticket, loader.Handle.new(film.source.raw), surfaces, film.delays, film.loops)
         }
         .FrameArrived { ticket } => state.frame_arrived(ticket)
-        .Copied { png, tiff, path } => {
-            let is_copied = copy_picture(png, tiff, path)
-            let name = app.Origin { path: path.clone() }.name()
-            state.handle(.Say(if is_copied { "Copied $name" } else { "Could not copy $name to the clipboard" }))
+        .Copied { png, origin } => {
+            let next = w.ui().copies_next
+            w.change { mut ui => ui.is_copying = false }
+            if next is .Some(other) {
+                // The user wants another picture by now.
+                if png is .Some(unused) { Cocoa.release(unused) }
+                w.start_copy(other)
+            } else {
+                let is_copied = png is .Some(data) && w.offer(data, origin.path)
+                state.handle(.Say(if is_copied { "Copied ${origin.name()}" } else { "Cannot copy ${origin.name()}" }))
+            }
         }
         .Said(text) => state.handle(.Say(text.clone()))
     }
@@ -132,11 +139,6 @@ pub fn Window.follow(w: Window) needs { Desktop, std.Unsafe } {
 
 pub fn Window.change(w: Window, f: |mut Ui| -> ()) { std.hot.with_box_mut<Kept, ()>(w.raw) { mut kept => f(mut kept.ui) } }
 
-pub fn Window.film_set(w: Window, source: Option<Id>) needs { C } {
-    if w.ui().film is .Some(old) { C.release(old) }
-    w.change { mut ui => ui.film = source }
-}
-
 /// The picture of the clipboard for a thread that is to read `origin`, which releases it.
 pub fn Window.pasted_for(w: Window, origin: app.Origin) -> Option<Id> needs { Cocoa } {
     if !origin.path.is_empty() { return .None }
@@ -148,9 +150,8 @@ pub fn Window.carry_out(w: Window, effect: app.Effect) needs { Desktop, std.Unsa
     match effect {
         .Decode { ticket, origin, bounds, whole, urgent } => w.start(.Decode { ticket, origin: origin.clone(), pasted: w.pasted_for(origin), bounds, whole }, urgent)
         .OpenFilm { ticket, path } => w.start(.OpenFilm { ticket, path: path.clone() }, true)
-        .DecodeFrame { ticket, frame, surface } => if ui.film is .Some(source) { w.start(.Frame { ticket, source: C.retain(source), frame, surface: Cocoa.retain(Id { raw: surface }) }, true) }
-        .CloseFilm => w.film_set(.None)
-        .CopyPicture(origin) => w.start(.Copy { origin: origin.clone(), pasted: w.pasted_for(origin) }, true)
+        .DecodeFrame { ticket, source, frame, surface } => w.start(.Frame { ticket, source: C.retain(Id { raw: source }), frame, surface: Cocoa.retain(Id { raw: surface }) }, true)
+        .CopyPicture(origin) => w.start_copy(origin)
         .Resize { width, height } => w.resize(width, height)
         .FullScreen(on) => if ui.window is .Some(window) && w.is_full_screen() != on { Cocoa.toggle_full_screen(window, .None) }
         .AlwaysOnTop(on) => if ui.window is .Some(window) { Cocoa.set_level(window, if on { LEVEL_FLOATING } else { 0 }) }
@@ -507,13 +508,37 @@ pub fn Window.paste(w: Window) needs { Desktop, std.Unsafe } {
     w.send(.Pasted { files: file_urls(pasteboard), text, has_picture: picture.is_some() })
 }
 
-/// Takes over the data.
-priv fn copy_picture(png: Id, tiff: Id, path: str) -> bool needs { Cocoa, Constants, std.Unsafe } {
+/// Copies a picture, but only one at a time: it takes as much memory as the whole picture and more.
+pub fn Window.start_copy(w: Window, origin: app.Origin) needs { Mac } {
+    let is_copying = w.ui().is_copying
+    w.change { mut ui =>
+        ui.is_copying = true
+        ui.copies_next = if is_copying { .Some(origin.clone()) } else { .None }
+    }
+    if !is_copying { w.start(.Copy { origin: origin.clone(), pasted: w.pasted_for(origin) }, true) }
+}
+
+/// Puts the bytes of a PNG file on the clipboard, and takes them over. Few apps want TIFF, which is large, so that is made
+/// when one does.
+pub fn Window.offer(w: Window, png: Id, path: str) -> bool needs { Cocoa, Constants, std.Unsafe } {
     let pasteboard = Cocoa.general_pasteboard(Cocoa.ns_pasteboard())
     let item = new(Cocoa.ns_pasteboard_item())
     let _ = Cocoa.set_data(item, Cocoa.autorelease(png), Constants.png_type().read())
-    let _ = Cocoa.set_data(item, Cocoa.autorelease(tiff), Constants.tiff_type().read())
+    if w.ui().view is .Some(view) { let _ = Cocoa.set_data_provider(item, view, array([Constants.tiff_type().read()])) }
     if !path.is_empty() && Cocoa.absolute_string(url_of(path)) is .Some(url) { let _ = Cocoa.set_string(item, url, Constants.file_url_type().read()) }
     let _ = Cocoa.clear_contents(pasteboard)
     Cocoa.write_objects(pasteboard, array([item]))
+}
+
+@c_fn("nanoview_provide")
+pub fn provide_tiff(_view: Id, _cmd: Selector, _pasteboard: Option<Id>, item: Id, type_name: Id) {
+    provide { Cocoa, Constants, C, std.sys.SystemFs, std.Unsafe } {
+        let .Some(png) = Cocoa.data_for_type(item, Constants.png_type().read()) else { return }
+        let .Some(source) = C.image_source_data(png, .None) else { return }
+        if image_lazy(source, 0) is .Some(image) {
+            if encode(image, "public.tiff") is .Some(tiff) { let _ = Cocoa.set_data(item, tiff, type_name) }
+            C.release(image)
+        }
+        C.release(source)
+    }
 }

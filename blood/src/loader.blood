@@ -4,24 +4,25 @@
 /// It decodes nothing itself, and only one thread uses it.
 namespace loader
 
-/// Memory with pixels that the window server draws from. It is linear: the compiler refuses code that loses one or
-/// frees it twice.
-pub linear struct Surface { raw: u64 }
+/// An object of the system: a surface, which has pixels that the window server draws from, or an open animation. It is
+/// linear: the compiler refuses code that loses one or frees it twice.
+pub linear struct Handle { raw: u64 }
 
 pub service Surfaces {
     /// Lets the system take the pixels when it runs short of memory.
     fn lend(raw: u64);
     /// Takes that back. Answers whether the pixels are still there.
     fn claim(raw: u64) -> bool;
+    /// Frees any `Handle`.
     fn free(raw: u64);
 }
 
-pub fn Surface.new(raw: u64) -> Surface { Surface { raw } }
+pub fn Handle.new(raw: u64) -> Handle { Handle { raw } }
 
-pub fn Surface.raw(s: Surface) -> u64 { s.raw }
+pub fn Handle.raw(h: Handle) -> u64 { h.raw }
 
-pub fn Surface.free(move s: Surface) needs { Surfaces } {
-    let Surface { raw } = move s
+pub fn Handle.free(move h: Handle) needs { Surfaces } {
+    let Handle { raw } = move h
     Surfaces.free(raw)
 }
 
@@ -60,9 +61,9 @@ pub struct About {
     details: str = ""
 }
 
-pub linear struct Picture { surface: Surface, about: About }
+pub linear struct Picture { surface: Handle, about: About }
 
-pub fn Picture.new(raw: u64, move about: About) -> Picture { Picture { surface: Surface.new(raw), about } }
+pub fn Picture.new(raw: u64, move about: About) -> Picture { Picture { surface: Handle.new(raw), about } }
 
 pub fn Picture.raw(p: Picture) -> u64 { p.surface.raw() }
 

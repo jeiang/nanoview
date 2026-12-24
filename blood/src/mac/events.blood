@@ -24,6 +24,7 @@ pub extern service Callbacks {
     @c_symbol("nanoview_open_recent") fn open_recent() -> std.ffi.CFn<fn(Id, Selector, Id)>
     @c_symbol("nanoview_clear_recent") fn clear_recent() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
     @c_symbol("nanoview_validate") fn validate() -> std.ffi.CFn<fn(Id, Selector, Id) -> bool>
+    @c_symbol("nanoview_provide") fn provide_tiff() -> std.ffi.CFn<fn(Id, Selector, Option<Id>, Id, Id)>
     @c_symbol("nanoview_menu_bar") fn menu_bar() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
     @c_symbol("nanoview_menu_update") fn menu_update() -> std.ffi.CFn<fn(Id, Selector, Id)>
 }
@@ -32,7 +33,7 @@ priv fn view_class() -> Id needs { Runtime, Cocoa, Callbacks } {
     let action = c"v@:@"
     let question = c"B@:@"
     let plain_question = c"B@:"
-    class_define(c"NanoviewView", Cocoa.ns_view(), [
+    let class = class_define(c"NanoviewView", Cocoa.ns_view(), [
         // NSView.
         Method { name: c"isFlipped", types: plain_question, implementation: Callbacks.yes().raw() }
         Method { name: c"acceptsFirstResponder", types: plain_question, implementation: Callbacks.yes().raw() }
@@ -66,10 +67,15 @@ priv fn view_class() -> Id needs { Runtime, Cocoa, Callbacks } {
         Method { name: c"validateMenuItem:", types: question, implementation: Callbacks.validate().raw() }
         Method { name: c"menuNeedsUpdate:", types: action, implementation: Callbacks.menu_update().raw() }
         Method { name: c"nanoviewMenuBar:", types: action, implementation: Callbacks.menu_bar().raw() }
+        // The provider of what is on the clipboard.
+        Method { name: c"pasteboard:item:provideDataForType:", types: c"v@:@@@", implementation: Callbacks.provide_tiff().raw() }
         // Timers.
         Method { name: c"nanoviewTick:", types: action, implementation: Callbacks.tick().raw() }
         Method { name: c"nanoviewShow:", types: action, implementation: Callbacks.show().raw() }
     ])
+    // A pasteboard asks for this one, unlike windows and menus with theirs.
+    if Runtime.protocol(c"NSPasteboardItemDataProvider") is .Some(provider) { let _ = Runtime.protocol_add(class, provider) }
+    class
 }
 
 @c_fn("nanoview_yes")

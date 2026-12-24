@@ -49,12 +49,11 @@ priv fn answer(mut s: State, effect: Effect) -> bool needs { Test } {
     match effect {
         .Decode { ticket, origin, bounds, whole, .. } => s.decoded(ticket, decode(origin, bounds, whole))
         .OpenFilm { ticket, .. } => {
-            let surfaces = Vec.new_linear<loader.Surface>()
-            for _ in 0..film.SURFACES { surfaces.push_linear(loader.Surface.new(loader.Bank.mint())) }
-            s.film_opened(ticket, surfaces, [100, 200, 10], 2)
+            let surfaces = Vec.new_linear<loader.Handle>()
+            for _ in 0..film.SURFACES { surfaces.push_linear(loader.Handle.new(loader.Bank.mint())) }
+            s.film_opened(ticket, loader.Handle.new(loader.Bank.mint()), surfaces, [100, 200, 10], 2)
         }
         .DecodeFrame { ticket, .. } => s.frame_arrived(ticket)
-        .CloseFilm => {}
         _ => return false
     }
     true
@@ -651,7 +650,7 @@ test "whatever happens in whatever order, the window comes to rest with what was
             }
             for effect in std.mem.take(mut s.effects) { if effect is .Decode { .. } || effect is .OpenFilm { .. } || effect is .DecodeFrame { .. } { pending.push(effect.clone()) } }
             // The system may take all but the picture on screen and the film.
-            assert loader.Bank.held() <= 1 + film.SURFACES
+            assert loader.Bank.held() <= 2 + film.SURFACES
             assert s.scene().picture.is_some() || s.status != .Shown
             assert s.wake() is .Some(at) && at == 0 || s.status != .Loading || !pending.is_empty()
         }

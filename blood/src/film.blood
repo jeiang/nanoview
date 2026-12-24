@@ -13,8 +13,9 @@ pub const SPEED_STEP: u64 = 25
 pub linear struct Film {
     /// Tells the frames of this one from those of others. 0 if there is no film.
     ticket: u64
-    /// Empty until the file has been opened.
-    surfaces: Vec<loader.Surface>
+    /// What the frames are decoded from. `.None` until the file has been opened.
+    source: Option<loader.Handle>
+    surfaces: Vec<loader.Handle>
     /// How long each frame stays, in milliseconds.
     delays: Vec<u64>
     /// How often it is to play, or 0 for ever.
@@ -34,12 +35,13 @@ pub linear struct Film {
 }
 
 pub fn Film.new() -> Film {
-    Film { ticket: 0, surfaces: Vec.new_linear<loader.Surface>(), delays: [], loops: 0, playing: false, finished: false, frame: 0, front: 0, plays: 0, hurried: false, asked: false, ready: false, due: 0 }
+    Film { ticket: 0, source: .None, surfaces: Vec.new_linear<loader.Handle>(), delays: [], loops: 0, playing: false, finished: false, frame: 0, front: 0, plays: 0, hurried: false, asked: false, ready: false, due: 0 }
 }
 
 pub fn Film.close(move f: Film) needs { loader.Surfaces } {
-    let Film { surfaces, .. } = move f
+    let Film { source, surfaces, .. } = move f
     surfaces.drain_with { move surface => surface.free() }
+    if move source is .Some(source) { source.free() }
 }
 
 /// Ends the film, and waits for the one with this ticket.
@@ -50,8 +52,9 @@ pub fn Film.reset(mut f: Film, ticket: u64) needs { loader.Surfaces } {
 }
 
 /// The file is open, and its first frame is in the first surface.
-pub fn Film.start(mut f: Film, move surfaces: Vec<loader.Surface>, delays: Vec<u64>, loops: u64, now: u64, speed: u64) needs { loader.Surfaces } {
+pub fn Film.start(mut f: Film, move source: loader.Handle, move surfaces: Vec<loader.Handle>, delays: Vec<u64>, loops: u64, now: u64, speed: u64) needs { loader.Surfaces } {
     f.reset(f.ticket)
+    if std.mem.replace(mut f.source, .Some(source)) is .Some(old) { old.free() }
     std.mem.replace(mut f.surfaces, move surfaces).drain_with { move surface => surface.free() }
     f.delays = delays.clone()
     f.loops = loops
@@ -59,7 +62,7 @@ pub fn Film.start(mut f: Film, move surfaces: Vec<loader.Surface>, delays: Vec<u
     f.due = now + f.stay(speed)
 }
 
-pub fn Film.is_open(f: Film) -> bool { !f.delays.is_empty() }
+pub fn Film.is_open(f: Film) -> bool { f.source.is_some() }
 
 /// The surface with the shown frame.
 pub fn Film.surface(f: Film) -> Option<u64> { if f.is_open() { .Some(f.surfaces[f.front].raw()) } else { .None } }
@@ -70,11 +73,13 @@ priv fn Film.stay(f: Film, speed: u64) -> u64 {
     (if asked < 20 { 100 } else { asked }) * 100_000_000 / speed
 }
 
-/// The frame to decode next, and the surface it goes into. It is decoded early, also while the film is paused.
-pub fn Film.next(mut f: Film) -> Option<(u64, u64)> {
-    if !f.is_open() || f.asked || f.ready { return .None }
+/// What to decode next: from which source, which frame, and into which surface. It is decoded early, also while the film is
+/// paused.
+pub fn Film.next(mut f: Film) -> Option<(u64, u64, u64)> {
+    let .Some(source) = f.source else { return .None }
+    if f.asked || f.ready { return .None }
     f.asked = true
-    .Some(((f.frame + 1) % f.delays.len(), f.surfaces[(f.front + 1) % SURFACES].raw()))
+    .Some((source.raw(), (f.frame + 1) % f.delays.len(), f.surfaces[(f.front + 1) % SURFACES].raw()))
 }
 
 /// The frame of `next` is in its surface.

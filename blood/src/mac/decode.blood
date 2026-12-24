@@ -41,8 +41,8 @@ priv enum Answer {
     Decoded { ticket: u64, picture: Option<Decoded> }
     FilmOpened { ticket: u64, film: Option<OpenFilm> }
     FrameArrived { ticket: u64 }
-    /// The bytes of a PNG and a TIFF file.
-    Copied { png: Id, tiff: Id, path: str }
+    /// The bytes of a PNG file.
+    Copied { png: Option<Id>, origin: app.Origin }
     Said(str)
 }
 
@@ -88,13 +88,12 @@ priv fn Task.run(task: Task) -> Answer needs { Imaging, std.Unsafe } {
             .FrameArrived { ticket }
         }
         .Copy { origin, pasted } => {
+            let png: Option<Id> = .None
             if image_of(origin, pasted) is .Some(image) {
-                let png = encode(image, "public.png")
-                let tiff = encode(image, "public.tiff")
+                if encode(image, "public.png") is .Some(data) { png = .Some(Cocoa.retain(data)) }
                 C.release(image)
-                if png is .Some(png) && tiff is .Some(tiff) { return .Copied { png: Cocoa.retain(png), tiff: Cocoa.retain(tiff), path: origin.path.clone() } }
             }
-            .Said("Cannot copy ${origin.name()}")
+            .Copied { png, origin: origin.clone() }
         }
         .Save { origin, pasted, target } => {
             let name = app.name_of(target)

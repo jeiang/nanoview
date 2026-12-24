@@ -217,20 +217,23 @@ static void monkey(void) {
     static const int codes[] = {124, 124, 123, 49, 115, 119, 7, 96, 1, 24, 27, 29, 18, 32, 13, 35, 6, 11, 15, 37, 46, 9, 34, 14, 36, 53, 40, 47, 33, 30, 125, 126, 120, 45};
     NSWindow *w = target();
     NSSize size = w.contentView.bounds.size;
-    NSPoint at = NSMakePoint(random() % (long)size.width, random() % (long)size.height);
+    // At the edges and in the title bar, AppKit would wait for a real mouse.
+    NSPoint at = NSMakePoint(20 + random() % (long)(size.width - 40), 20 + random() % (long)(size.height - 80));
     switch (random() % 12) {
         case 0: case 1: gesture(random() % 2, (int)random()); break;
         case 2: [w setContentSize:NSMakeSize(320 + random() % 1200, 240 + random() % 700)]; break;
         case 3: case 4: {
             NSEventType types[] = {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp};
-            for (int i = 0; i < 3; i++, at.x += random() % 60, at.y -= random() % 60)
+            for (int i = 0; i < 3; i++, at.x += random() % 60 - 30, at.y += random() % 60 - 30)
                 [w sendEvent:[NSEvent mouseEventWithType:types[i] location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 + random() % 2 pressure:1]];
             break;
         }
         case 5: press(8, "c"); break;
         case 6: press(9, "c"); break;
         default: {
-            int code = codes[random() % (sizeof codes / sizeof *codes)];
+            static const int typing[] = {45, 14, 13, 51, 123, 36, 36, 53};
+            // In a text field, some of the others open a list and wait for the user.
+            int code = [w.firstResponder isKindOfClass:NSText.class] ? typing[random() % 8] : codes[random() % (sizeof codes / sizeof *codes)];
             press(code, code >= 125 ? "a" : code == 49 && random() % 2 ? "s" : "");
         }
     }

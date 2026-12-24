@@ -33,6 +33,8 @@ pub extern service Runtime {
     fn class_allocate(superclass: Id, name: std.ffi.CStr, extra_bytes: u64) -> Id = "objc_allocateClassPair"
     fn class_register(class: Id) = "objc_registerClassPair"
     fn method_add(class: Id, name: Selector, implementation: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn protocol(name: std.ffi.CStr) -> Option<Id> = "objc_getProtocol"
+    fn protocol_add(class: Id, protocol: Id) -> bool = "class_addProtocol"
     fn variable_add(class: Id, name: std.ffi.CStr, size: u64, alignment_log2: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
     fn variable_get(object: Id, name: std.ffi.CStr, mut value: u64) -> u64 = "object_getInstanceVariable"
     fn variable_set(object: Id, name: std.ffi.CStr, value: u64) -> u64 = "object_setInstanceVariable"
@@ -267,6 +269,7 @@ pub extern service Cocoa {
     @objc("stringForType:") fn string_for_type(pasteboard: Id, type_name: Id) -> Option<Id>
     @objc("dataForType:") fn data_for_type(pasteboard: Id, type_name: Id) -> Option<Id>
     @objc("setData:forType:") fn set_data(item: Id, data: Id, type_name: Id) -> bool
+    @objc("setDataProvider:forTypes:") fn set_data_provider(item: Id, provider: Id, types: Id) -> bool
     @objc("setString:forType:") fn set_string(item: Id, text: Id, type_name: Id) -> bool
 }
 
