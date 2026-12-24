@@ -2,10 +2,10 @@
 namespace mac
 
 pub layer Finder: desk.Desk needs { Cocoa, C } {
-    fn trash(path: str) -> str fails { desk.NotMoved } {
+    fn trash(path: str) -> Option<str> {
         let to: u64 = 0
-        if !Cocoa.trash_item(Cocoa.default_manager(Cocoa.ns_file_manager()), url_of(path), mut to, .None) || to == 0 { fail desk.NotMoved.Refused }
-        text_of(Cocoa.path(Id { raw: to }) ?? string(""))
+        if !Cocoa.trash_item(Cocoa.default_manager(Cocoa.ns_file_manager()), url_of(path), mut to, .None) || to == 0 { return .None }
+        .Some(text_of(Cocoa.path(Id { raw: to })?))
     }
     fn move_new(from: str, to: str) fails { desk.NotMoved } {
         let fail_if_exists: u32 = 4
@@ -27,4 +27,4 @@ pub layer Finder: desk.Desk needs { Cocoa, C } {
     }
 }
 
-priv fn nanoseconds(date: Option<Id>) -> i64 needs { Cocoa } { if date is .Some(date) { (Cocoa.seconds_since_1970(date) * 1.0e9).to_i64() } else { 0 } }
+priv fn nanoseconds(date: Option<Id>) -> i64 needs { Cocoa } { if date is .Some(known) { (Cocoa.seconds_since_1970(known) * 1.0e9).to_i64() } else { 0 } }

@@ -199,6 +199,7 @@ pub extern service Cocoa {
     // NSEvent.
     @objc("locationInWindow") fn location_in_window(event: Id) -> Point
     @objc("modifierFlags") fn modifier_flags(event: Id) -> u64
+    @objc("charactersIgnoringModifiers") fn characters_but_shift(event: Id) -> Option<Id>
     @objc("charactersByApplyingModifiers:") fn characters_with(event: Id, modifiers: u64) -> Option<Id>
     @objc("clickCount") fn click_count(event: Id) -> i64
     @objc("buttonNumber") fn button_number(event: Id) -> i64
@@ -308,6 +309,7 @@ pub extern service C {
     fn bitmap_context(data: u64, width: u64, height: u64, bits: u64, row: u64, space: Id, info: u32) -> Option<Id> = "CGBitmapContextCreate"
     fn context_image(context: Id) -> Option<Id> = "CGBitmapContextCreateImage"
     fn draw_image(context: Id, move rect: Rect, image: Id) = "CGContextDrawImage"
+    fn concatenate(context: Id, move transform: Transform) = "CGContextConcatCTM"
     fn set_blend_mode(context: Id, mode: i32) = "CGContextSetBlendMode"
     fn set_interpolation_quality(context: Id, quality: i32) = "CGContextSetInterpolationQuality"
     fn retain(object: Id) -> Id = "CFRetain"

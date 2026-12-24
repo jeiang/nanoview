@@ -18,7 +18,6 @@ priv struct Kept {
 }
 
 /// The objects of the window. Those that are `.None` do not exist yet.
-@derive(Copy)
 priv struct Ui {
     window: Option<Id> = .None
     view: Option<Id> = .None
@@ -47,8 +46,8 @@ pub fn Window.new(move state: app.State) -> Window needs { app.World } {
     let scene = state.scene()
     let state_box: u64 = match std.hot.try_box_new(state) {
         .Ok(raw) => raw
-        .Err(state) => {
-            state.close()
+        .Err(unboxed) => {
+            unboxed.close()
             0
         }
     }
@@ -58,7 +57,7 @@ pub fn Window.new(move state: app.State) -> Window needs { app.World } {
 /// The window of the view that a callback is about.
 priv fn window_of(view: Id) -> Window needs { Runtime } { Window { raw: payload_of(view) } }
 
-pub fn Window.ui(w: Window) -> Ui { std.hot.with_box<Kept, Ui>(w.raw) { kept => kept.ui } }
+pub fn Window.ui(w: Window) -> Ui { std.hot.with_box<Kept, Ui>(w.raw) { kept => kept.ui.clone() } }
 
 pub fn Window.state(w: Window) -> u64 { std.hot.with_box<Kept, u64>(w.raw) { kept => kept.state } }
 
@@ -146,7 +145,6 @@ pub fn Window.pasted_for(w: Window, origin: app.Origin) -> Option<Id> needs { Co
 
 pub fn Window.carry_out(w: Window, effect: app.Effect) needs { Desktop, std.Unsafe } {
     let ui = w.ui()
-    let application = Cocoa.shared_application(Cocoa.ns_application())
     match effect {
         .Decode { ticket, origin, bounds, whole, urgent } => w.start(.Decode { ticket, origin: origin.clone(), pasted: w.pasted_for(origin), bounds, whole }, urgent)
         .OpenFilm { ticket, path } => w.start(.OpenFilm { ticket, path: path.clone() }, true)

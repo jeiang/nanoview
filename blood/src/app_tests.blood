@@ -3,11 +3,11 @@ namespace app
 
 /// Renames in the files of the test. The Trash is `/Trash`, and it takes nothing from `/locked`.
 pub layer desk.Desk.InFiles: desk.Desk needs { std.sys.Fs } {
-    fn trash(path: str) -> str fails { desk.NotMoved } {
+    fn trash(path: str) -> Option<str> {
         let to = "/Trash/${name_of(path)}"
-        if path.starts_with("/locked") { fail desk.NotMoved.Refused }
-        std.sys.Fs.rename(path, to) catch { _ => fail desk.NotMoved.Missing }
-        to
+        if path.starts_with("/locked") { return .None }
+        std.sys.Fs.rename(path, to) catch { std.sys.IoError { .. } => return .None }
+        .Some(to)
     }
     fn move_new(from: str, to: str) fails { desk.NotMoved } {
         if std.sys.Fs.exists(to) ?? false { fail desk.NotMoved.Exists }
@@ -183,6 +183,25 @@ test "a neighbor is on screen at once, and only it" {
         // Only the picture on screen cannot be taken by the system.
         assert loader.Bank.held() == 1 && loader.Bank.count() == 3
         let _ = run(mut s)
+        end(s)
+    }
+}
+
+test "one picture gets few neighbors, and a step gets many more in its direction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        for i in 10..60 { add(["/p/$i.jpg"]) }
+        let s = viewer("", "/p/30.jpg")
+        assert loader.Bank.count() == 4
+        for action in [actions.Action.Next, .Previous] {
+            let _ = does(mut s, action)
+            assert loader.Bank.count() == 21
+            // All of these are there without waiting for a decoder.
+            for _ in 0..15 {
+                s.handle(.Perform(action))
+                assert s.status == .Shown
+            }
+            let _ = run(mut s)
+        }
         end(s)
     }
 }

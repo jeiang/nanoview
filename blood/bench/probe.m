@@ -1,7 +1,7 @@
 // Loaded into nanoview with DYLD_INSERT_LIBRARIES, whichever build it is: hides its window, keeps it
 // from taking the focus, plays a script of keys, and records frames, memory, CPU and GPU time.
 //
-//   clang -fobjc-arc -dynamiclib -framework AppKit -framework QuartzCore -framework IOKit -framework ImageIO probe.m -o probe.dylib
+//   clang -fobjc-arc -dynamiclib -framework AppKit -framework QuartzCore -framework IOKit -framework IOSurface -framework ImageIO probe.m -o probe.dylib
 //
 // PROBE_OUT names the file for one JSON object per line. PROBE_SCRIPT holds steps separated by ';':
 //   settle:MS       wait until no frame came for MS milliseconds (at most 20 s)
@@ -12,10 +12,17 @@
 //   pinch:N:MS      N magnify events, MS apart
 //   mark:NAME       record memory, CPU and GPU time
 //   shot:FILE       write the window as it is composited to a PNG file, below the desktop so that nobody sees it
+//   give:TYPE:FILE  put the bytes of a file on the pasteboard, which is a private one here
+//   take:TYPE:FILE  write what the pasteboard has of a type to a file
+//   menus           write the menu bar and the context menu, with keys, check marks and what is enabled
+//   purge           take the pixels of all surfaces that the app lent to the system, as a shortage of memory does
+//   monkey:N:SEED   N random keys, gestures, drags and window sizes, but none that opens a panel or another app,
+//                   touches the Trash or leaves the window
 //   quit
 // PROBE_FRAMES is "metal" or "layer": which kind of frame the app shows its picture with.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <IOSurface/IOSurfaceObjC.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -93,14 +100,17 @@ static void mark(const char *name) {
     mach_timebase_info(&tb);
     double tick = (double)tb.numer / tb.denom / 1e6;
     fprintf(out,
-            "{\"event\":\"mark\",\"name\":\"%s\",\"ms\":%.2f,\"footprint_mb\":%.1f,\"peak_mb\":%.1f,\"volatile_mb\":%.1f,"
+            "{\"event\":\"mark\",\"name\":\"%s\",\"ms\":%.2f,\"footprint_mb\":%.1f,\"peak_mb\":%.1f,"
             "\"cpu_ms\":%.2f,\"instructions_m\":%.1f,\"energy_mj\":%.2f,\"gpu_ms\":%.2f,\"wakeups\":%llu,\"frames\":%lu}\n",
             name, (now() - started) * 1e3, vm.phys_footprint / 1e6, r.ri_lifetime_max_phys_footprint / 1e6,
-            (vm.purgeable_volatile_resident + vm.purgeable_volatile_pmap) / 1e6, (r.ri_user_time + r.ri_system_time) * tick,
+            (r.ri_user_time + r.ri_system_time) * tick,
             r.ri_instructions / 1e6, r.ri_energy_nj / 1e6, gpu_ms(), r.ri_pkg_idle_wkups + r.ri_interrupt_wkups,
             atomic_load(&frames));
     fflush(out);
 }
+
+static NSPasteboard *board;
+static NSHashTable<IOSurface *> *surfaces;
 
 static NSWindow *target(void) {
     for (NSWindow *w in NSApp.windows)
@@ -147,6 +157,19 @@ static NSString *characters(int code) {
     return [NSString stringWithCharacters:&c length:1];
 }
 
+static void list(NSMenu *menu, NSString *path) {
+    [menu update];
+    for (NSMenuItem *i in menu.itemArray) {
+        if (i.isSeparatorItem) continue;
+        NSString *title = [path stringByAppendingFormat:@"/%@", i.title];
+        if (i.submenu) { list(i.submenu, title); continue; }
+        unichar key = i.keyEquivalent.length ? [i.keyEquivalent characterAtIndex:0] : 0;
+        NSEventModifierFlags m = i.keyEquivalentModifierMask;
+        fprintf(out, "{\"event\":\"item\",\"title\":\"%s\",\"key\":\"%s%s%s%s%x\",\"on\":%d,\"enabled\":%d}\n", title.UTF8String, key && m & NSEventModifierFlagControl ? "ctrl+" : "",
+                key && m & NSEventModifierFlagOption ? "alt+" : "", key && m & NSEventModifierFlagShift ? "shift+" : "", key && m & NSEventModifierFlagCommand ? "cmd+" : "", key, i.state == NSControlStateValueOn, i.enabled);
+    }
+}
+
 static void press(int code, const char *modifiers) {
     NSWindow *w = target();
     NSString *s = characters(code);
@@ -189,6 +212,30 @@ static void gesture(bool pinch, int i) {
     CFRelease(cg);
 }
 
+static void monkey(void) {
+    // Codes of keys that act within the window, and what may go with them.
+    static const int codes[] = {124, 124, 123, 49, 115, 119, 7, 96, 1, 24, 27, 29, 18, 32, 13, 35, 6, 11, 15, 37, 46, 9, 34, 14, 36, 53, 40, 47, 33, 30, 125, 126, 120, 45};
+    NSWindow *w = target();
+    NSSize size = w.contentView.bounds.size;
+    NSPoint at = NSMakePoint(random() % (long)size.width, random() % (long)size.height);
+    switch (random() % 12) {
+        case 0: case 1: gesture(random() % 2, (int)random()); break;
+        case 2: [w setContentSize:NSMakeSize(320 + random() % 1200, 240 + random() % 700)]; break;
+        case 3: case 4: {
+            NSEventType types[] = {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp};
+            for (int i = 0; i < 3; i++, at.x += random() % 60, at.y -= random() % 60)
+                [w sendEvent:[NSEvent mouseEventWithType:types[i] location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 + random() % 2 pressure:1]];
+            break;
+        }
+        case 5: press(8, "c"); break;
+        case 6: press(9, "c"); break;
+        default: {
+            int code = codes[random() % (sizeof codes / sizeof *codes)];
+            press(code, code >= 125 ? "a" : code == 49 && random() % 2 ? "s" : "");
+        }
+    }
+}
+
 static void play(NSArray<NSString *> *steps) {
     for (NSString *step in steps) {
         NSArray<NSString *> *p = [step componentsSeparatedByString:@":"];
@@ -216,6 +263,38 @@ static void play(NSArray<NSString *> *steps) {
                 fprintf(out, "{\"event\":\"key\",\"code\":%d,\"latency_ms\":%.2f}\n", a, (atomic_load(&frame_last) - sent) * 1e3);
                 usleep(c * 1000);
             }
+        } else if ([verb isEqual:@"menus"]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                list(NSApp.mainMenu, @"");
+                NSView *v = target().contentView;
+                NSMenu *context = [v menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(50, 50) modifierFlags:0 timestamp:0 windowNumber:target().windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+                if (context) list(context, @"context");
+            });
+        } else if ([verb isEqual:@"purge"]) {
+            int taken = 0;
+            @synchronized(surfaces) {
+                for (IOSurface *s in surfaces) {
+                    IOSurfacePurgeabilityState state = kIOSurfacePurgeableKeepCurrent;
+                    [s setPurgeable:kIOSurfacePurgeableKeepCurrent oldState:&state];
+                    if (state != kIOSurfacePurgeableVolatile) continue;
+                    [s setPurgeable:kIOSurfacePurgeableEmpty oldState:NULL];
+                    taken++;
+                }
+            }
+            fprintf(out, "{\"event\":\"purge\",\"taken\":%d}\n", taken);
+        } else if ([verb isEqual:@"monkey"]) {
+            srandom(b);
+            for (int i = 0; i < a; i++) {
+                dispatch_sync(dispatch_get_main_queue(), ^{ @autoreleasepool { monkey(); } });
+                usleep(random() % 8000);
+            }
+        } else if ([verb isEqual:@"give"]) {
+            [board clearContents];
+            [board setData:[NSData dataWithContentsOfFile:p[2]] forType:p[1]];
+        } else if ([verb isEqual:@"take"]) {
+            NSData *data = [board dataForType:p[1]];
+            [data writeToFile:p[2] atomically:NO];
+            fprintf(out, "{\"event\":\"take\",\"types\":\"%s\",\"bytes\":%lu}\n", [board.types componentsJoinedByString:@" "].UTF8String, (unsigned long)data.length);
         } else if ([verb isEqual:@"scroll"] || [verb isEqual:@"pinch"]) {
             for (int i = 0; i < a; i++) {
                 dispatch_async(dispatch_get_main_queue(), ^{ gesture([verb isEqual:@"pinch"], i); });
@@ -255,6 +334,15 @@ __attribute__((constructor)) static void probe(void) {
             return ((BOOL(*)(id, SEL, NSInteger))old)(app, @selector(setActivationPolicy:), NSApplicationActivationPolicyAccessory);
         };
     });
+    surfaces = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    swizzle(IOSurface.class, @selector(setPurgeable:oldState:), ^id(IMP old) {
+        return ^kern_return_t(IOSurface *s, IOSurfacePurgeabilityState state, IOSurfacePurgeabilityState *before) {
+            @synchronized(surfaces) { [surfaces addObject:s]; }
+            return ((kern_return_t(*)(id, SEL, IOSurfacePurgeabilityState, IOSurfacePurgeabilityState *))old)(s, @selector(setPurgeable:oldState:), state, before);
+        };
+    });
+    board = [NSPasteboard pasteboardWithUniqueName];
+    method_setImplementation(class_getClassMethod(NSPasteboard.class, @selector(generalPasteboard)), imp_implementationWithBlock(^NSPasteboard *(id c) { return board; }));
     // A Metal app hands over a frame when its drawable is presented.
     for (NSString *name in @[ @"present", @"presentAtTime:", @"presentAfterMinimumDuration:" ]) {
         SEL sel = NSSelectorFromString(name);
@@ -268,7 +356,8 @@ __attribute__((constructor)) static void probe(void) {
     // A Core Animation app does when the run loop commits a transaction that changed a picture.
     swizzle(CALayer.class, @selector(setContents:), ^id(IMP old) {
         return ^(CALayer *l, id contents) {
-            if (contents && l.bounds.size.width >= 100 && ![l isKindOfClass:CAMetalLayer.class]) atomic_store(&contents_changed, true);
+            // AppKit's own layers have other kinds of contents.
+            if ([contents isKindOfClass:IOSurface.class]) atomic_store(&contents_changed, true);
             ((void (*)(id, SEL, id))old)(l, @selector(setContents:), contents);
         };
     });

@@ -110,6 +110,8 @@ pub linear struct State {
     folder: folder.Folder
     /// Where the file is in `folder`.
     index: Option<u64>
+    /// Whether the last step was forward. `.None` before the first one.
+    priv heads_forward: Option<bool>
     /// When `dir` was changed before it was listed.
     priv listed: Option<i64>
     /// The folder is listed once the picture is on screen, which must not wait for it.
@@ -158,9 +160,12 @@ pub linear struct State {
 
 /// How long a message stays.
 priv const MESSAGE_NS: u64 = 4_000_000_000
-/// How many pictures after and before the shown one are decoded early.
+/// How many pictures are decoded early in the direction in which the user steps, and in the other one.
 priv const AHEAD: u64 = 15
 priv const BEHIND: u64 = 5
+/// The same for a picture that was opened: most are looked at alone.
+priv const AHEAD_AT_REST: u64 = 2
+priv const BEHIND_AT_REST: u64 = 1
 
 /// Reads the settings and the recent list from `config_dir`.
 pub fn State.new(config_dir: str) -> State needs { World } {
@@ -168,7 +173,7 @@ pub fn State.new(config_dir: str) -> State needs { World } {
     let keys = keymap.Keymap.new()
     let problem = settings.load(config_dir, mut options, mut keys)
     let s = State {
-        settings: options, keys, window: Window { width: 800.0, height: 600.0 }, status: .Empty, path: "", dir: "", folder: folder.Folder {}, index: .None, listed: .None, must_list: false
+        settings: options, keys, window: Window { width: 800.0, height: 600.0 }, status: .Empty, path: "", dir: "", folder: folder.Folder {}, index: .None, heads_forward: .None, listed: .None, must_list: false
         kept: "", selection: [], page: 0, version: 0, loader: loader.Loader.new(), shown: .None, restless: false, is_final: false, waiting: []
         viewport: viewport.Viewport { width: 1.0, height: 1.0 }, turns: 0, mirror: false, flip: false, window_fitted: false, film: film.Film.new(), speed: 100, tickets: 0
         recent: recent.Recent {}, recent_dir: "", remembers: "", must_save_recent: false, info_shown: false, details_shown: false, message: "", message_until: .None
@@ -286,6 +291,7 @@ pub fn State.open(mut s: State, files: [str]) needs { World } {
         }
     }
     s.index = .None
+    s.heads_forward = .None
     s.must_list = true
     if opens_dir {
         s.list()
@@ -317,8 +323,8 @@ priv fn State.list(mut s: State) needs { World } {
         .Random => folder.Order {}
         .By(key) => folder.Order { key, ascending: !s.settings.sort_descending }
     }
-    s.folder = try { folder.list(s.dir, order, s.kept)? } catch { _ => {
-        s.notify("Could not read folder")
+    s.folder = try { folder.list(s.dir, order, s.kept)? } catch { e => {
+        s.notify("Could not read folder: ${e.kind.message()}")
         folder.Folder {}
     } }
     if s.settings.sort == .Random {
@@ -429,9 +435,13 @@ priv fn State.neighbors(s: State) -> Vec<loader.Key> {
     let .Some(index) = s.index else { return keys }
     let count = s.folder.len()
     let places: Vec<u64> = [index]
-    for distance in 1..=AHEAD {
-        places.push((index + distance) % count)
-        if distance <= BEHIND { places.push((index + count - distance % count) % count) }
+    let (ahead, behind) = if s.heads_forward.is_some() { (AHEAD, BEHIND) } else { (AHEAD_AT_REST, BEHIND_AT_REST) }
+    for distance in 1..=ahead {
+        let after = (index + distance) % count
+        let before = (index + count - distance % count) % count
+        let is_reversed = s.heads_forward == .Some(false)
+        places.push(if is_reversed { before } else { after })
+        if distance <= behind { places.push(if is_reversed { after } else { before }) }
     }
     for i in 1..places.len() {
         // In a small folder the ends meet.
@@ -525,9 +535,9 @@ priv fn State.fail(mut s: State, key: loader.Key) -> Option<Shown> needs { World
         return .None
     }
     s.waiting = []
-    if s.shows_file() && s.shown is .Some(shown) {
+    if s.shows_file() {
         // Another page of it can be shown, and still is.
-        s.page = shown.key.page
+        s.page = if s.shown is .Some(shown) { shown.key.page } else { 0 }
         s.notify("Cannot show page ${key.page + 1}")
         return .None
     }

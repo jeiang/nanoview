@@ -24,6 +24,7 @@ pub extern service Callbacks {
     @c_symbol("nanoview_open_recent") fn open_recent() -> std.ffi.CFn<fn(Id, Selector, Id)>
     @c_symbol("nanoview_clear_recent") fn clear_recent() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
     @c_symbol("nanoview_validate") fn validate() -> std.ffi.CFn<fn(Id, Selector, Id) -> bool>
+    @c_symbol("nanoview_menu_bar") fn menu_bar() -> std.ffi.CFn<fn(Id, Selector, Option<Id>)>
     @c_symbol("nanoview_menu_update") fn menu_update() -> std.ffi.CFn<fn(Id, Selector, Id)>
 }
 
@@ -64,6 +65,7 @@ priv fn view_class() -> Id needs { Runtime, Cocoa, Callbacks } {
         Method { name: c"nanoviewClearRecent:", types: action, implementation: Callbacks.clear_recent().raw() }
         Method { name: c"validateMenuItem:", types: question, implementation: Callbacks.validate().raw() }
         Method { name: c"menuNeedsUpdate:", types: action, implementation: Callbacks.menu_update().raw() }
+        Method { name: c"nanoviewMenuBar:", types: action, implementation: Callbacks.menu_bar().raw() }
         // Timers.
         Method { name: c"nanoviewTick:", types: action, implementation: Callbacks.tick().raw() }
         Method { name: c"nanoviewShow:", types: action, implementation: Callbacks.show().raw() }
@@ -82,7 +84,10 @@ pub fn launched(view: Id, _cmd: Selector, _notification: Option<Id>) {
         let w = window_of(view)
         Cocoa.activate(Cocoa.shared_application(Cocoa.ns_application()), true)
         if w.measure() is .Some(window) { w.send(.Resized(window)) }
-        if !w.ui().is_visible { Cocoa.perform_later(view, Runtime.selector(c"nanoviewShow:"), .None, PATIENCE_SECONDS, array([Constants.common_modes().read()])) }
+        let modes = array([Constants.common_modes().read()])
+        if !w.ui().is_visible { Cocoa.perform_later(view, Runtime.selector(c"nanoviewShow:"), .None, PATIENCE_SECONDS, modes) }
+        // The picture does not wait for the menu bar.
+        Cocoa.perform_later(view, Runtime.selector(c"nanoviewMenuBar:"), .None, 0.0, modes)
     }
 }
 
@@ -113,8 +118,11 @@ pub fn resized(view: Id, _cmd: Selector, _notification: Option<Id>) {
 
 /// The key of an event as the key table has it: the character without modifiers.
 priv fn key_of(event: Id) -> Option<actions.Shortcut> needs { Cocoa } {
-    let typed = text_of(Cocoa.characters_with(event, 0)?)
     let flags = Cocoa.modifier_flags(event)
+    let typed = text_of(Cocoa.characters_but_shift(event)?)
+    // Only here are arrows and function keys what AppKit calls them, but Shift counts, and Shift with = is not +.
+    let first = typed.chars()
+    if flags & (1 << 17) != 0 && first.next() is .Some(c) && c > 0x20 && c < 0xF700 { typed = text_of(Cocoa.characters_with(event, 0)?) }
     let lower = std.text.ascii_lower_str(typed)
     let characters = lower.chars()
     let typed_key = characters.next()?

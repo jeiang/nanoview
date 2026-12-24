@@ -123,6 +123,7 @@ priv fn State.rotate(mut s: State, quarters: u64) {
 
 pub fn State.step(mut s: State, forward: bool) needs { World } {
     s.slide_at = .None
+    s.heads_forward = .Some(forward)
     let gone = s.refresh()
     let count = s.folder.len()
     if count == 0 {
@@ -184,7 +185,7 @@ priv const TRASHED_MAX: u64 = 16
 priv fn State.trash(mut s: State) needs { World } {
     let name = name_of(s.path)
     let before = file_at(s.path)
-    let to = desk.Desk.trash(s.path) catch { _ => return s.notify("Could not move $name to the Trash") }
+    let .Some(to) = desk.Desk.trash(s.path) else { return s.notify("Could not move $name to the Trash") }
     // Only what is still the same file can be put back.
     if before is .Some(file) && file_at(to) == before {
         if s.trashed.len() == TRASHED_MAX { let _ = s.trashed.try_remove(0) }

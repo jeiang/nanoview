@@ -47,6 +47,8 @@ pub struct About {
     size: Size
     /// How large the picture in the file is, upright.
     full: Size
+    /// What EXIF calls it: 1 is upright.
+    orientation: u64 = 1
     pages: u64 = 1
     /// How many frames an animation has. Others have one.
     frames: u64 = 1

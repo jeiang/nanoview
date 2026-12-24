@@ -57,8 +57,12 @@ pub fn Window.add_group(w: Window, menu: Id, view: Id, group: actions.Group, app
     }
 }
 
-pub fn Window.menu_bar(w: Window, application: Id) needs { Runtime, Cocoa } {
-    let .Some(view) = w.ui().view else { return }
+@c_fn("nanoview_menu_bar")
+pub fn menu_bar(view: Id, _cmd: Selector, _sender: Option<Id>) {
+    provide { Runtime, Cocoa } { window_of(view).menu_bar_build(view, Cocoa.shared_application(Cocoa.ns_application())) }
+}
+
+pub fn Window.menu_bar_build(w: Window, view: Id, application: Id) needs { Runtime, Cocoa } {
     let bar = menu_new("")
     let app_menu = menu_new("nanoview")
     add(app_menu, "About nanoview", c"orderFrontStandardAboutPanel:", "", 0)

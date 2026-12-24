@@ -10,7 +10,7 @@ pub const ZOOM_MIN: f64 = 0.1
 /// Keeps every scale above zero, also while the window has no size.
 priv const SCALE_MIN: f64 = 0.0001
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Viewport {
     /// The size of the picture in pixels, after quarter turns.
     width: f64

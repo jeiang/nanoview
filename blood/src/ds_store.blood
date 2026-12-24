@@ -21,6 +21,7 @@ priv fn order_in(dir: str, name: str) -> Option<folder.Order> needs { std.sys.Fs
     order_for(bytes, name)
 }
 
+@derive(Copy)
 priv struct Store { bytes: [u8], addresses: u64, count: u64 }
 
 priv fn word(bytes: [u8], at: u64) -> Option<u64> {
@@ -79,6 +80,7 @@ priv struct Views {
     icons: Option<[u8]> = .None
 }
 
+@derive(Copy)
 priv struct Record { name: [u8], code: [u8], data: [u8], end: u64 }
 
 priv fn record(bytes: [u8], at: u64) -> Option<Record> {

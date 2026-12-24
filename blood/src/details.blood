@@ -41,7 +41,7 @@ pub fn text(f: Fields) -> str {
     let make = clean(f.make)
     let model = clean(f.model)
     // Most cameras repeat the make in the model.
-    let camera = if std.text.ascii_lower_str(model.clone()).starts_with(std.text.ascii_lower_str(make.clone())) { model } else { "$make $model".trim() }
+    let camera = if std.text.ascii_lower_str(model).starts_with(std.text.ascii_lower_str(make)) { model } else { "$make $model".trim() }
     if !camera.is_empty() { lines.push("Camera: $camera") }
     if !f.lens.is_empty() { lines.push("Lens: ${clean(f.lens)}") }
     if !f.date.is_empty() { lines.push("Taken: ${date(clean(f.date))}") }

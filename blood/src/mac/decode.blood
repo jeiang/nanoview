@@ -152,14 +152,22 @@ priv fn decode(origin: app.Origin, pasted: Option<Id>, bounds: loader.Size, whol
     let full = about.full
     if whole && (full.width * full.height > WHOLE_PIXELS_MAX || full.longest() > SIDE_MAX) { return .None }
     about.size = if whole { full } else { full.within(bounds) }
-    let image = thumbnail(source, origin.page, about.size.longest())?
+    // An image is decoded while it is drawn, a JPEG at no more than the size that it is drawn in. ImageIO reduces other
+    // formats better itself.
+    let is_drawn = about.format == "JPEG" || about.size == full
+    let image = (if is_drawn { image_lazy(source, origin.page) } else { thumbnail(source, origin.page, about.size.longest()) })?
     defer C.release(image)
     let surface = surface_new(about.size)?
-    draw(image, surface, about.size)
+    draw(image, surface, about.size, if is_drawn { about.orientation } else { 1 })
     .Some(Decoded { surface: surface.raw, about })
 }
 
-/// ImageIO reads a JPEG at an eighth, a quarter or half of its size where that is enough, and turns the picture upright.
+/// An image that is not decoded yet and does not keep its pixels, as it is in the file.
+priv fn image_lazy(source: Id, index: u64) -> Option<Id> needs { Imaging, std.Unsafe } {
+    C.image_at(source, index, dictionary([(Constants.should_cache().read(), Cocoa.number_bool(Cocoa.ns_number(), false))]))
+}
+
+/// An upright image of this size.
 priv fn thumbnail(source: Id, index: u64, side: u64) -> Option<Id> needs { Imaging, std.Unsafe } {
     let options = dictionary([(Constants.thumbnail_always().read(), yes()), (Constants.thumbnail_transform().read(), yes()), (Constants.thumbnail_size().read(), number(side.to_i64()))])
     C.image_thumbnail(source, index, options)
@@ -182,21 +190,38 @@ priv fn surface_new(size: loader.Size) -> Option<Id> needs { Cocoa, Constants, C
 
 priv const PIXEL_FORMAT_BGRA: i64 = 0x42475241
 
-/// Fills the surface with the image.
-priv fn draw(image: Id, surface: Id, size: loader.Size) needs { Cocoa, Constants, C, std.Unsafe } {
+/// Fills the surface with the image, and turns it upright from what EXIF calls its orientation.
+priv fn draw(image: Id, surface: Id, size: loader.Size, orientation: u64) needs { Cocoa, Constants, C, std.Unsafe } {
     let _ = Cocoa.lock(surface, 0, 0)
     let space = C.color_space(Constants.srgb().read())
     let premultiplied_first_little_endian: u32 = 2 | (2 << 12)
     if C.bitmap_context(Cocoa.base_address(surface), size.width, size.height, 8, Cocoa.bytes_per_row(surface).to_u64(), space, premultiplied_first_little_endian) is .Some(context) {
         let blend_copy: i32 = 17
-        let quality_high: i32 = 3
+        let quality_medium: i32 = 4
         C.set_blend_mode(context, blend_copy)
-        C.set_interpolation_quality(context, quality_high)
-        C.draw_image(context, rect(0.0, 0.0, size.width.to_f64(), size.height.to_f64()), image)
+        C.set_interpolation_quality(context, quality_medium)
+        let width = size.width.to_f64()
+        let height = size.height.to_f64()
+        C.concatenate(context, upright(orientation, width, height))
+        C.draw_image(context, if orientation >= 5 { rect(0.0, 0.0, height, width) } else { rect(0.0, 0.0, width, height) }, image)
         C.release(context)
     }
     C.release(space)
     let _ = Cocoa.unlock(surface, 0, 0)
+}
+
+/// Turns and mirrors a picture so that it is upright in a space of this size, where y grows upward.
+priv fn upright(orientation: u64, width: f64, height: f64) -> Transform {
+    match orientation {
+        2 => Transform { a: -1.0, b: 0.0, c: 0.0, d: 1.0, x: width }
+        3 => Transform { a: -1.0, b: 0.0, c: 0.0, d: -1.0, x: width, y: height }
+        4 => Transform { a: 1.0, b: 0.0, c: 0.0, d: -1.0, y: height }
+        5 => Transform { a: 0.0, b: -1.0, c: -1.0, d: 0.0, x: width, y: height }
+        6 => Transform { a: 0.0, b: -1.0, c: 1.0, d: 0.0, y: height }
+        7 => Transform { a: 0.0, b: 1.0, c: 1.0, d: 0.0 }
+        8 => Transform { a: 0.0, b: 1.0, c: -1.0, d: 0.0, x: width }
+        _ => Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0 }
+    }
 }
 
 // Animations.
@@ -241,11 +266,10 @@ priv fn film_open(path: str) -> Option<OpenFilm> needs { Imaging, std.Unsafe } {
 }
 
 /// Draws a frame as it is on screen, with what remains of the ones before.
-priv fn film_draw(source: Id, frame: u64, surface: Id) -> bool needs { Cocoa, Constants, C, std.Unsafe } {
-    let no = Cocoa.number_bool(Cocoa.ns_number(), false)
-    let .Some(image) = C.image_at(source, frame, dictionary([(Constants.should_cache().read(), no)])) else { return false }
+priv fn film_draw(source: Id, frame: u64, surface: Id) -> bool needs { Imaging, std.Unsafe } {
+    let .Some(image) = image_lazy(source, frame) else { return false }
     let size = loader.Size { width: Cocoa.surface_width(surface).to_u64(), height: Cocoa.surface_height(surface).to_u64() }
-    draw(image, surface, size)
+    draw(image, surface, size, 1)
     C.release(image)
     true
 }
@@ -274,9 +298,9 @@ priv fn about_of(source: Id, origin: app.Origin) -> Option<loader.About> needs {
     let height = integer(properties, "PixelHeight")?
     if width == 0 || height == 0 || width > PIXELS_MAX || height > PIXELS_MAX || width * height > PIXELS_MAX { return .None }
     // Orientations from 5 on are a quarter turn away from upright.
-    let turned = (integer(properties, "Orientation") ?? 1) >= 5
-    let full = if turned { loader.Size { width: height, height: width } } else { loader.Size { width, height } }
-    let about = loader.About { size: full, full, format: format_of(source, origin.path), details: details_of(properties) }
+    let orientation = integer(properties, "Orientation") ?? 1
+    let full = if orientation >= 5 { loader.Size { width: height, height: width } } else { loader.Size { width, height } }
+    let about = loader.About { size: full, full, orientation, format: format_of(source, origin.path), details: details_of(properties) }
     if count > 1 && delay_of(source, 0).is_some() { about.frames = count } else { about.pages = count }
     if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(origin.path))).ok() is .Some(stat) {
         about.bytes = stat.len

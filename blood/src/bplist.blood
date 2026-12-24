@@ -2,6 +2,7 @@
 /// hold. An object is named by its number.
 namespace bplist
 
+@derive(Copy)
 pub struct Plist {
     bytes: [u8]
     /// Where the objects end and the trailer begins.

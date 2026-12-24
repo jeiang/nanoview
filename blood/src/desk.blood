@@ -15,8 +15,8 @@ pub enum NotMoved {
 pub struct Dates { created: i64 = 0, added: i64 = 0 }
 
 pub service Desk {
-    /// Moves a file to the Trash. Answers where it is now.
-    fn trash(path: str) -> str fails { NotMoved };
+    /// Moves a file to the Trash. Answers where it is now, or `.None` if it is still where it was.
+    fn trash(path: str) -> Option<str>;
     /// Renames a file, but never replaces another one.
     fn move_new(from: str, to: str) fails { NotMoved };
     fn dates(path: str) -> Dates;

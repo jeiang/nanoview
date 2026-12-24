@@ -8,11 +8,13 @@ pub fn main() {
         let _ = Runtime.pool_push()
         let files: Vec<str> = []
         for argument in std.os.args() { if !argument.starts_with("--") { files.push(argument.clone()) } }
-        let state = app.State.new("${std.os.env("HOME") ?? ""}/Library/Application Support/nanoview")
+        let own_folder = "${std.os.env("HOME") ?? ""}/Library/Application Support/nanoview"
+        let state = app.State.new(own_folder)
         if state.settings.single_instance && hand_over(files) { return state.close() }
         let options = state.settings
         let w = Window.new(move state)
-        w.send(.Resized(measure_display()))
+        let room = room_remembered(own_folder)
+        w.send(.Resized(room ?? measure_display()))
         if !files.is_empty() { w.send(.Open(files)) }
 
         let application = Cocoa.shared_application(Cocoa.ns_application())
@@ -21,14 +23,34 @@ pub fn main() {
         let activation_policy_regular: i64 = 0
         let _ = Cocoa.set_activation_policy(application, activation_policy_regular)
         let view = w.build(options)
-        if w.measure() is .Some(window) { w.send(.Resized(window)) }
+        if w.measure() is .Some(window) {
+            w.send(.Resized(window))
+            if room != .Some(window) { room_remember(own_folder, window) }
+        }
         Cocoa.set_delegate(application, .Some(view))
-        w.menu_bar(application)
         Cocoa.run(application)
     }
 }
 
-/// The main display, before AppKit is there to ask.
+// The first picture is decoded for the room that windows have on the screen, which only AppKit knows, and it is not there
+// yet. The room is seldom another one than at the last start.
+
+priv fn room_remembered(own_folder: str) -> Option<app.Window> needs { std.sys.Fs } {
+    let numbers: Vec<f64> = []
+    let text = (try std.sys.Fs.read_text(std.path.join(own_folder, ROOM))).ok()?
+    for number in text.trim().split(" ") { numbers.push((try std.num.parse_f64(number)).ok()?) }
+    if numbers.len() != 3 || !(numbers[0] >= WIDTH && numbers[0] < 1.0e5 && numbers[1] >= HEIGHT && numbers[1] < 1.0e5 && numbers[2] >= 1.0 && numbers[2] <= 4.0) { return .None }
+    .Some(app.Window { width: WIDTH, height: HEIGHT, screen_width: numbers[0], screen_height: numbers[1], density: numbers[2] })
+}
+
+priv fn room_remember(own_folder: str, window: app.Window) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(own_folder) ?? ()
+    std.sys.Fs.write(std.path.join(own_folder, ROOM), std.bytes.of_str("${window.screen_width} ${window.screen_height} ${window.density}\n")) ?? ()
+}
+
+priv const ROOM: str = "screen"
+
+/// The main display, menu bar and Dock included.
 priv fn measure_display() -> app.Window needs { C } {
     let window = app.Window { width: WIDTH, height: HEIGHT }
     let .Some(mode) = C.display_mode(C.main_display()) else { return window }
