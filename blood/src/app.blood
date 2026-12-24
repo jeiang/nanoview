@@ -436,9 +436,12 @@ priv fn State.missing(s: State) -> Option<loader.Key> {
 priv fn State.neighbors(s: State) -> Vec<loader.Key> needs { loader.Surfaces } {
     let keys: Vec<loader.Key> = []
     let .Some(index) = s.index else { return keys }
+    let is_short = loader.Surfaces.is_short()
+    // The system would take them before the user steps.
+    if is_short && s.heads_forward.is_none() { return keys }
     let count = s.folder.len()
     let places: Vec<u64> = [index]
-    let (ahead, behind) = if s.heads_forward.is_some() && !loader.Surfaces.is_short() { (AHEAD, BEHIND) } else { (AHEAD_NEAR, BEHIND_NEAR) }
+    let (ahead, behind) = if s.heads_forward.is_some() && !is_short { (AHEAD, BEHIND) } else { (AHEAD_NEAR, BEHIND_NEAR) }
     for distance in 1..=ahead {
         let after = (index + distance) % count
         let before = (index + count - distance % count) % count

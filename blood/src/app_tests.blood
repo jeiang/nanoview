@@ -211,6 +211,7 @@ test "when memory is short, only the nearest pictures are decoded, and they are 
         for i in 10..60 { add(["/p/$i.jpg"]) }
         loader.Bank.set_short(true)
         let s = viewer("", "/p/30.jpg")
+        assert loader.Bank.count() == 1
         let _ = does(mut s, .Next)
         for _ in 0..10 {
             assert loader.Bank.count() == 4
