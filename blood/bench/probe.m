@@ -66,6 +66,9 @@ static void hide(NSWindow *w) {
     if (w.level >= NSPopUpMenuWindowLevel) return;
     w.alphaValue = 0;
     w.ignoresMouseEvents = YES;
+    // A window that others cover gets no display link, and an app that draws with one would seem to hang.
+    w.level = NSStatusWindowLevel;
+    w.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
 }
 
 /// Milliseconds of GPU time that the driver has charged to this process.
@@ -136,7 +139,7 @@ static void shoot(NSString *path) {
         fprintf(out, "{\"event\":\"shot\",\"width\":%zu,\"height\":%zu}\n", CGImageGetWidth(image), CGImageGetHeight(image));
         CGImageRelease(image);
     } else fprintf(out, "{\"event\":\"shot\",\"failed\":true}\n");
-    w.alphaValue = 0;
+    hide(w);
 }
 
 /// What the key with a virtual key code types on a US keyboard.
