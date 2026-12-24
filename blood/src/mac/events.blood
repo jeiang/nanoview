@@ -33,6 +33,8 @@ pub extern service Callbacks {
 priv fn stage_class() -> Id needs { Runtime, Cocoa, Callbacks } {
     class_define(c"NanoviewStage", Cocoa.ns_view(), [
         Method { name: c"isFlipped", types: c"B@:", implementation: Callbacks.yes().raw() }
+        // The first click in a window that is not active reaches the picture, too.
+        Method { name: c"acceptsFirstMouse:", types: c"B@:@", implementation: Callbacks.yes().raw() }
     ])
 }
 
