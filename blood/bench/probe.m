@@ -9,7 +9,12 @@
 //   key:CODE:N:MS:MODIFIERS  press virtual key CODE N times, MS apart after each one's frame, with
 //                   modifiers out of c (Command), s (Shift) and a (Option)
 //   scroll:N:MS     N precise scroll events, MS apart
-//   pinch:N:MS      N magnify events, MS apart
+//   wheel:N:MS:X:Y  N clicks of a mouse wheel, MS apart, X and Y points from the top left corner, or in the middle
+//   pinch:N:MS:X:Y  N magnify events, likewise
+//   click:N         click N times in the middle, 2 for a double click
+//   button:N        press the mouse's button N, 3 for back and 4 for forward
+//   drag:X:Y        drag with the mouse from the middle, X points to the right and Y down
+//   size:W:H        give the window's content this size
 //   mark:NAME       record memory, CPU and GPU time
 //   shot:FILE       write the window as it is composited to a PNG file, below the desktop so that nobody sees it
 //   give:TYPE:FILE  put the bytes of a file on the pasteboard, which is a private one here
@@ -136,7 +141,7 @@ static void shoot(NSString *path) {
         CGImageDestinationAddImage(to, image, NULL);
         CGImageDestinationFinalize(to);
         CFRelease(to);
-        fprintf(out, "{\"event\":\"shot\",\"width\":%zu,\"height\":%zu}\n", CGImageGetWidth(image), CGImageGetHeight(image));
+        fprintf(out, "{\"event\":\"shot\",\"width\":%zu,\"height\":%zu,\"title\":\"%s\"}\n", CGImageGetWidth(image), CGImageGetHeight(image), w.title.UTF8String);
         CGImageRelease(image);
     } else fprintf(out, "{\"event\":\"shot\",\"failed\":true}\n");
     hide(w);
@@ -190,16 +195,27 @@ static void press(int code, const char *modifiers) {
     }
 }
 
-static void gesture(bool pinch, int i) {
+static NSPoint middle(void) {
+    NSSize size = target().contentView.bounds.size;
+    return NSMakePoint(size.width / 2, size.height / 2);
+}
+
+static void mouse(NSEventType type, NSPoint at, long clicks) {
     NSWindow *w = target();
-    NSPoint at = NSMakePoint(w.contentView.bounds.size.width / 2, w.contentView.bounds.size.height / 2);
+    [w sendEvent:[NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:clicks pressure:1]];
+}
+
+static void gesture(NSString *kind, int i, NSPoint at) {
+    NSWindow *w = target();
     CGEventRef cg;
-    if (pinch) {
+    if ([kind isEqual:@"pinch"]) {
         cg = CGEventCreate(NULL);
         CGEventSetType(cg, 29);               // kCGEventGesture
         CGEventSetIntegerValueField(cg, 110, 8);  // the gesture's kind: zoom
         CGEventSetDoubleValueField(cg, 113, i % 40 < 20 ? 0.04 : -0.04);
         CGEventSetIntegerValueField(cg, 132, 2);  // its phase: changed
+    } else if ([kind isEqual:@"wheel"]) {
+        cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, i % 40 < 20 ? 1 : -1);
     } else {
         int d = i % 40 < 20 ? 12 : -12;
         cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, d, d);
@@ -210,7 +226,7 @@ static void gesture(bool pinch, int i) {
     CGEventSetLocation(cg, global);
     CGEventSetIntegerValueField(cg, 51, w.windowNumber);  // the window under the pointer
     NSEvent *e = [NSEvent eventWithCGEvent:cg];
-    if (pinch) [w.contentView.window.firstResponder magnifyWithEvent:e];
+    if ([kind isEqual:@"pinch"]) [w.contentView.window.firstResponder magnifyWithEvent:e];
     else [[w.contentView hitTest:at] ?: w.contentView scrollWheel:e];
     CFRelease(cg);
 }
@@ -223,12 +239,12 @@ static void monkey(void) {
     // At the edges and in the title bar, AppKit would wait for a real mouse.
     NSPoint at = NSMakePoint(20 + random() % (long)(size.width - 40), 20 + random() % (long)(size.height - 80));
     switch (random() % 12) {
-        case 0: case 1: gesture(random() % 2, (int)random()); break;
+        case 0: case 1: gesture(@[ @"scroll", @"wheel", @"pinch" ][random() % 3], (int)random(), at); break;
         case 2: [w setContentSize:NSMakeSize(320 + random() % 1200, 240 + random() % 700)]; break;
         case 3: case 4: {
             NSEventType types[] = {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp};
             for (int i = 0; i < 3; i++, at.x += random() % 60 - 30, at.y += random() % 60 - 30)
-                [w sendEvent:[NSEvent mouseEventWithType:types[i] location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 + random() % 2 pressure:1]];
+                mouse(types[i], at, 1 + random() % 2);
             break;
         }
         case 5: press(8, "c"); break;
@@ -301,11 +317,34 @@ static void play(NSArray<NSString *> *steps) {
             NSData *data = [board dataForType:p[1]];
             [data writeToFile:p[2] atomically:NO];
             fprintf(out, "{\"event\":\"take\",\"types\":\"%s\",\"bytes\":%lu}\n", [board.types componentsJoinedByString:@" "].UTF8String, (unsigned long)data.length);
-        } else if ([verb isEqual:@"scroll"] || [verb isEqual:@"pinch"]) {
+        } else if ([@[ @"scroll", @"wheel", @"pinch" ] containsObject:verb]) {
             for (int i = 0; i < a; i++) {
-                dispatch_async(dispatch_get_main_queue(), ^{ gesture([verb isEqual:@"pinch"], i); });
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    gesture(verb, i, p.count > 4 ? NSMakePoint(c, target().contentView.bounds.size.height - p[4].intValue) : middle());
+                });
                 usleep(b * 1000);
             }
+        } else if ([verb isEqual:@"drag"]) {
+            __block NSPoint from;
+            dispatch_sync(dispatch_get_main_queue(), ^{ from = middle(); });
+            for (int i = 0; i <= 11; i++) {
+                double part = MIN(i, 10) / 10.0;
+                NSEventType type = i == 0 ? NSEventTypeLeftMouseDown : i == 11 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged;
+                dispatch_sync(dispatch_get_main_queue(), ^{ mouse(type, NSMakePoint(from.x + a * part, from.y - b * part), 1); });
+                usleep(20000);
+            }
+        } else if ([verb isEqual:@"click"]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                for (int i = 1; i <= a; i++) mouse(NSEventTypeLeftMouseDown, middle(), i), mouse(NSEventTypeLeftMouseUp, middle(), i);
+            });
+        } else if ([verb isEqual:@"button"]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                CGEventRef cg = CGEventCreateMouseEvent(NULL, kCGEventOtherMouseDown, CGPointZero, a);
+                [[target().contentView hitTest:middle()] otherMouseDown:[NSEvent eventWithCGEvent:cg]];
+                CFRelease(cg);
+            });
+        } else if ([verb isEqual:@"size"]) {
+            dispatch_sync(dispatch_get_main_queue(), ^{ [target() setContentSize:NSMakeSize(a, b)]; });
         } else if ([verb isEqual:@"quit"]) {
             fflush(out);
             _exit(0);
