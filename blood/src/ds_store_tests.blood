@@ -31,7 +31,8 @@ test "a cut or damaged file gives some order and never traps" (seed: u64) {
 /// `{"a": true, "list": ["x", "y"]}`, written by Python's plistlib.
 priv const SAMPLE: [u8; 67] = b"bplist00\xd2\x01\x02\x03\x04QaTlist\x09\xa2\x05\x06QxQy\x08\x0d\x0f\x14\x15\x18\x1a\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c"
 
-test "a property list gives its values, and a damaged one never traps" (seed: u64, mut t: std.Tape) {
+test "a property list gives its values, and a damaged one never traps" (seed: u64) {
+    let t = std.tape.fresh(seed)
     let .Some(p) = bplist.parse(SAMPLE) else { assert false; return }
     let .Some(list) = p.value(p.top, b"list") else { assert false; return }
     assert p.flag(p.value(p.top, b"a") ?? 99) == .Some(true) && p.len(list) == .Some(2) && p.value(p.top, b"b").is_none()

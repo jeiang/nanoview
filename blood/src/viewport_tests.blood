@@ -54,7 +54,8 @@ priv fn is_placed(position: f64, extent: f64, view_extent: f64) -> bool {
     if extent <= view_extent { close_to(position, (view_extent - extent) / 2.0) } else { position <= 0.0 && position + extent >= view_extent - 0.0001 }
 }
 
-test "whatever is done to it, the picture stays within its limits and under the pointer" (seed: u64, mut t: std.Tape) {
+test "whatever is done to it, the picture stays within its limits and under the pointer" (seed: u64) {
+    let t = std.tape.fresh(seed)
     let v = Viewport { width: t.uint_span(1, 20000).to_f64(), height: t.uint_span(1, 20000).to_f64(), upscale: t.bool() }
     v.resize(t.uint_span(0, 3000).to_f64(), t.uint_span(0, 2000).to_f64(), t.uint_span(1, 3).to_f64())
     for _ in 0..12 {

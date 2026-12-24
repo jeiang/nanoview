@@ -125,11 +125,47 @@
               platforms = systems;
             };
           };
+          # The port in blood/, with the same bundle.
+          nanoview-blood = pkgs.stdenv.mkDerivation {
+            pname = "nanoview-blood";
+            inherit version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./blood/package.blood
+                ./blood/src
+                ./macos
+                # A test reads the Finder fixture of the Zig app.
+                ./src/testdata
+              ];
+            };
+            nativeBuildInputs = [ (bloodFor pkgs) ];
+            buildInputs = [ pkgs.apple-sdk_27 ];
+            buildPhase = ''
+              cd blood
+              blood build mac.main --opt z --lto full -o nanoview
+            '';
+            doCheck = true;
+            checkPhase = "blood test";
+            installPhase = ''
+              contents="$out/Applications/nanoview.app/Contents"
+              install -D nanoview -t "$contents/MacOS"
+              install -Dm644 ../macos/AppIcon.icns -t "$contents/Resources"
+              install -Dm644 ../macos/Info.plist -t "$contents"
+              mkdir $out/bin
+              ln -s "$contents/MacOS/nanoview" $out/bin/
+            '';
+            meta = {
+              mainProgram = "nanoview";
+              platforms = lib.platforms.darwin;
+            };
+          };
         in
         {
           inherit nanoview;
           default = nanoview;
         }
+        // lib.optionalAttrs isDarwin { inherit nanoview-blood; }
       );
 
       apps = forSystems (pkgs: {

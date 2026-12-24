@@ -57,7 +57,8 @@ priv fn draw_name(mut t: std.Tape) -> str {
     name
 }
 
-test "the order of names has no contradictions" (seed: u64, mut t: std.Tape) {
+test "the order of names has no contradictions" (seed: u64) {
+    let t = std.tape.fresh(seed)
     let a = draw_name(mut t)
     let b = draw_name(mut t)
     let c = draw_name(mut t)
