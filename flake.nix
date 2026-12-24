@@ -30,6 +30,8 @@
         builtins.match ".*\\.version = \"([^\"]+)\".*" (builtins.readFile ./build.zig.zon)
       );
       zigFor = pkgs: zig-overlay.packages.${pkgs.stdenv.hostPlatform.system}."0.17.1";
+      # What the port in blood/ builds with.
+      bloodFor = pkgs: pkgs.callPackage ./nix/blood.nix { };
       src = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
@@ -170,6 +172,11 @@
             ];
           }
         );
+        # The port in blood/.
+        blood = pkgs.mkShell {
+          packages = [ (bloodFor pkgs) ];
+          buildInputs = lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.apple-sdk_27;
+        };
       });
     };
 }
