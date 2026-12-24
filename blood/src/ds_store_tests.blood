@@ -1,0 +1,48 @@
+namespace ds_store
+
+priv fn fixture() -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read("../src/testdata/list_date_modified.DS_Store") ?? [] }
+
+test "a list that Finder sorts by date is read, and only for its folder" {
+    provide { std.sys.SystemFs } {
+        assert order_for(fixture(), "child") == .Some(folder.Order { key: .Modified, ascending: false })
+        assert order_for(fixture(), "other").is_none()
+    }
+}
+
+test "the settings of a folder come from its parent" {
+    let bytes = provide { std.sys.SystemFs } { fixture() }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pictures/child")?
+        std.sys.Fs.write("/pictures/.DS_Store", bytes)?
+        assert detect("/pictures/child") == folder.Order { key: .Modified, ascending: false }
+        assert detect("/pictures") == folder.Order {}
+    }
+}
+
+test "a cut or damaged file gives some order and never traps" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let bytes = provide { std.sys.SystemFs } { fixture() }
+    assert !bytes.is_empty()
+    if t.bool() { bytes.truncate(t.pick(bytes.len())) }
+    for _ in 0..t.pick(6) { if !bytes.is_empty() { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() } }
+    let _ = order_for(bytes, "child")
+}
+
+/// `{"a": true, "list": ["x", "y"]}`, written by Python's plistlib.
+priv const SAMPLE: [u8; 67] = b"bplist00\xd2\x01\x02\x03\x04QaTlist\x09\xa2\x05\x06QxQy\x08\x0d\x0f\x14\x15\x18\x1a\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c"
+
+test "a property list gives its values, and a damaged one never traps" (seed: u64, mut t: std.Tape) {
+    let .Some(p) = bplist.parse(SAMPLE) else { assert false; return }
+    let .Some(list) = p.value(p.top, b"list") else { assert false; return }
+    assert p.flag(p.value(p.top, b"a") ?? 99) == .Some(true) && p.len(list) == .Some(2) && p.value(p.top, b"b").is_none()
+    assert p.text(p.item(list, 1) ?? 99) is .Some(text) && text.eq(b"y")
+    let bytes = std.slice.to_vec(SAMPLE)
+    for _ in 0..t.pick(5) { bytes[t.pick(67)] = t.pick(256).to_u8() }
+    let .Some(damaged) = bplist.parse(bytes) else { return }
+    for object in 0..9 {
+        let _ = damaged.text(object)
+        let _ = damaged.flag(object)
+        let _ = damaged.item(object, 1)
+        let _ = damaged.value(object, b"list")
+    }
+}

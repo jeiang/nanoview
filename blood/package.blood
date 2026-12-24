@@ -1,0 +1,11 @@
+/// nanoview in Blood: a proof of concept beside the Zig app, for macOS.
+Package {
+    name: "nanoview"
+    entry: "mac.main"
+    src: "src"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "Foundation", "ImageIO", "IOSurface", "QuartzCore", "UniformTypeIdentifiers"] }
+    }
+}

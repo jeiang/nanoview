@@ -1,0 +1,80 @@
+namespace viewport
+
+priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+
+test "a small picture is centered at its size, and a large one shrinks to fit" {
+    let small = Viewport { width: 100.0, height: 50.0 }
+    small.resize(400.0, 300.0, 1.0)
+    assert small.scale == 1.0 && small.x == 150.0 && small.y == 125.0
+    let large = Viewport { width: 800.0, height: 300.0 }
+    large.resize(400.0, 300.0, 2.0)
+    assert large.scale == 0.5 && large.x == 0.0 && large.y == 75.0
+}
+
+test "each way to fit picks its side, and only upscaling enlarges" {
+    let v = Viewport { width: 800.0, height: 200.0, upscale: true }
+    v.resize(400.0, 300.0, 1.0)
+    let fits: [(Fit, f64); 4] = [(.Whole, 0.5), (.Width, 0.5), (.Height, 1.5), (.Fill, 1.5)]
+    for (fit, scale) in fits {
+        v.fit = fit
+        v.to_fit()
+        assert v.scale == scale
+    }
+    v.upscale = false
+    v.to_fit()
+    assert v.scale == 1.0
+}
+
+test "zooming out stops at ten percent, or at the scale that fits" {
+    let v = Viewport { width: 1000.0, height: 500.0 }
+    v.resize(400.0, 400.0, 1.0)
+    v.zoom(200.0, 200.0, 0.01)
+    assert v.scale == 0.1 && v.x == 150.0 && v.y == 175.0
+    let huge = Viewport { width: 10000.0, height: 10000.0 }
+    huge.resize(400.0, 300.0, 2.0)
+    huge.zoom(200.0, 150.0, 0.1)
+    assert huge.scale == 0.03 && !huge.fitted
+}
+
+test "zoom lock carries the scale and what was in the center" {
+    let previous = Viewport { width: 1000.0, height: 800.0 }
+    previous.resize(400.0, 300.0, 1.0)
+    previous.to_actual()
+    previous.pan(-100.0, -100.0)
+    let next = Viewport { width: 2000.0, height: 1600.0 }
+    next.resize(400.0, 300.0, 1.0)
+    next.carry(previous)
+    assert next.scale == previous.scale
+    assert close_to((200.0 - previous.x) / 1000.0, (200.0 - next.x) / 2000.0)
+    assert close_to((150.0 - previous.y) / 800.0, (150.0 - next.y) / 1600.0)
+}
+
+/// No gap at an edge beside a picture that is larger than the window, and one that is smaller is centered.
+priv fn is_placed(position: f64, extent: f64, view_extent: f64) -> bool {
+    if extent <= view_extent { close_to(position, (view_extent - extent) / 2.0) } else { position <= 0.0 && position + extent >= view_extent - 0.0001 }
+}
+
+test "whatever is done to it, the picture stays within its limits and under the pointer" (seed: u64, mut t: std.Tape) {
+    let v = Viewport { width: t.uint_span(1, 20000).to_f64(), height: t.uint_span(1, 20000).to_f64(), upscale: t.bool() }
+    v.resize(t.uint_span(0, 3000).to_f64(), t.uint_span(0, 2000).to_f64(), t.uint_span(1, 3).to_f64())
+    for _ in 0..12 {
+        let x = t.uint_span(0, 3000).to_f64()
+        let y = t.uint_span(0, 2000).to_f64()
+        match t.pick(6) {
+            0 => {
+                let before = v
+                v.zoom(x, y, t.uint_span(1, 400).to_f64() / 100.0)
+                // Where the window is full of picture on both sides, no edge got in the way.
+                let left = x - (x - before.x) * v.scale / before.scale
+                if left < 0.0 && left + v.width * v.scale > v.view_width { assert ((x - v.x) / v.scale - (x - before.x) / before.scale).abs() < 0.01 }
+            }
+            1 => v.pan(x - 1500.0, y - 1000.0)
+            2 => v.resize(x, y, t.uint_span(1, 3).to_f64())
+            3 => v.toggle()
+            4 => v.to_actual()
+            _ => v.to_fit()
+        }
+        assert v.scale >= v.scale_min() && v.scale <= v.scale_max()
+        assert is_placed(v.x, v.width * v.scale, v.view_width) && is_placed(v.y, v.height * v.scale, v.view_height)
+    }
+}

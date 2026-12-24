@@ -1,0 +1,122 @@
+namespace settings
+
+priv fn read(text: str) -> (Settings, Option<Problem>) {
+    let s = Settings {}
+    let keys = keymap.Keymap.new()
+    let problem = parse(text, mut s, mut keys)
+    (s, problem)
+}
+
+test "every setting is read, with comments and spaces around it" {
+    let (s, problem) = read("""
+         # preferences
+
+         fit_mode = fill # cropped
+        fit_upscale=true
+        smooth = false
+        zoom_lock = true
+        checkerboard = true
+        zoom_step_percent = 400
+        loop = false
+        slideshow_seconds = 3600
+        slideshow_reverse = true
+        trash_confirm = true
+        after_trash = previous
+        background = #1A2b3C # dark blue
+        window_fit = first
+        window_min_percent = 30
+        window_max_percent = 90
+        sort = date_created
+        sort_descending = true
+        title = full
+        title_bar = hidden
+        always_on_top = true
+        recent = false
+        single_instance = true
+        animation = false
+        """)
+    assert problem.is_none()
+    assert s == Settings {
+        fit_mode: .Fill, fit_upscale: true, smooth: false, zoom_lock: true, checkerboard: true, zoom_step_percent: 400, wraps: false, slideshow_seconds: 3600, slideshow_reverse: true
+        trash_confirm: true, after_trash: .Previous, background: .Some(Color { red: 0x1A, green: 0x2B, blue: 0x3C }), window_fit: .First, window_min_percent: 30, window_max_percent: 90
+        sort: .By(.Created), sort_descending: true, title: .Full, always_on_top: true, recent: false, single_instance: true, animation: false
+    }
+    let (theme, _) = read("background = #000000\r\nbackground = theme\r")
+    assert theme == Settings {}
+}
+
+test "a line with a mistake is named, changes nothing, and does not stop the others" {
+    let wrong: [(str, Reason); 21] = [
+        ("unknown = true", .UnknownKey), ("smooth = yes", .BadValue), ("fit_mode = sideways", .BadValue), ("zoom_step_percent = 0", .BadValue), ("zoom_step_percent = 401", .BadValue)
+        ("slideshow_seconds = -1", .BadValue), ("slideshow_seconds = 1_0", .BadValue), ("slideshow_seconds =", .BadValue), ("slideshow_seconds = 99999999999999999999", .BadValue)
+        ("smooth true", .MissingEquals), ("background = #12345", .BadValue), ("background = #12345g", .BadValue), ("background = 123456", .BadValue), ("background = # red", .BadValue)
+        ("window_max_percent = 9", .BadValue), ("window_min_percent = 101", .BadValue), ("sort = date_added", .BadValue), ("title = path", .BadValue)
+        ("key.fly = a", .UnknownAction), ("key.next = hyper+n", .BadKeyName), ("key.next = a,,b", .BadKeyName)
+    ]
+    for (line, reason) in wrong {
+        let (s, problem) = read("# comment\n\n$line\ncheckerboard=true\nalso_bad=1")
+        assert problem == .Some(Problem { line: 3, reason })
+        assert s == Settings { checkerboard: true }
+    }
+}
+
+test "window bounds that cross go back to the default ones" {
+    let (s, problem) = read("window_min_percent=50\nwindow_max_percent=40")
+    assert problem == .Some(Problem { line: 0, reason: .WindowMinAboveMax }) && s == Settings {}
+}
+
+test "the file is found in its directory, and one that is too long is refused" {
+    provide { std.sys.MemFs } {
+        let s = Settings {}
+        let keys = keymap.Keymap.new()
+        assert load("/config", mut s, mut keys).is_none()
+        std.sys.Fs.make_dir_all("/config")?
+        std.sys.write_text("/config/settings.conf", "loop = false")?
+        assert load("/config", mut s, mut keys).is_none() && !s.wraps
+        std.sys.write_text("/config/settings.conf", std.text.repeat(" ", 16385))?
+        assert load("/config", mut s, mut keys) == .Some(Problem { line: 0, reason: .TooLong })
+    }
+}
+
+test "keys are read in any order and case" {
+    let reload = actions.Shortcut { key: 'r', cmd: true, shift: true }
+    let same: [str; 4] = ["cmd+shift+r", "shift+cmd+r", "SHIFT+Cmd+R", " shift+cmd+r "]
+    for text in same { assert keymap.parse(text) == .Some(reload) }
+    assert keymap.parse("alt+ctrl+shift+cmd+pagedown") == .Some(actions.Shortcut { key: actions.PAGE_DOWN, cmd: true, ctrl: true, alt: true, shift: true })
+    assert keymap.parse("option+F12") == .Some(actions.Shortcut { key: actions.F1 + 11, alt: true })
+    assert keymap.parse("+") == .Some(actions.Shortcut { key: '+' }) && keymap.parse("shift++") == .Some(actions.Shortcut { key: '+', shift: true })
+    let wrong: [str; 16] = ["", "cmd+", "shift+shift+a", "hyper+a", "f0", "f13", "f1x", "f+1", "ab", "cmd++a", "é", ",", "#", "+a", "cmd+shift", "\t"]
+    for text in wrong { assert keymap.parse(text).is_none() }
+}
+
+test "a line replaces the keys of its action, and the later of two uses of a key wins" {
+    let keys = keymap.Keymap.new()
+    let s = Settings {}
+    let problem = parse("key.open =\nkey.next = n, shift+N # comment\nkey.zoom_in = x", mut s, mut keys)
+    assert problem == .Some(Problem { line: 3, reason: .KeyBoundTwice })
+    assert keys.first(.Open).is_none() && keys.first(.Random).is_none()
+    assert keys.action(actions.Shortcut { key: 'n', shift: true }) == .Some(.Next) && keys.action(actions.Shortcut { key: actions.RIGHT }).is_none()
+    assert keys.action(actions.Shortcut { key: 'x' }) == .Some(.ZoomIn)
+}
+
+test "every action has a key and a name of its own" {
+    let keys = keymap.Keymap.new()
+    assert keys.settle().is_none()
+    for i in 0..actions.ALL.len() {
+        assert keys.first(actions.ALL[i].action).is_some()
+        for j in 0..i { assert actions.ALL[i].name != actions.ALL[j].name && actions.ALL[i].title != actions.ALL[j].title && actions.ALL[i].action != actions.ALL[j].action }
+    }
+}
+
+test "the recent list keeps ten paths, newest first, and survives being saved" {
+    provide { std.sys.MemFs } {
+        let list = recent.load("/state/nanoview")?
+        for i in 0..12 { list.add("/p$i") }
+        list.add("/p5")
+        list.add("/two\nlines")
+        assert std.text.join(list.paths, " ") == "/p5 /p11 /p10 /p9 /p8 /p7 /p6 /p4 /p3 /p2"
+        list.save("/state/nanoview")?
+        assert recent.load("/state/nanoview")?.paths == list.paths
+        assert recent.parse("/a\r\n\nrelative.png\n/b\n/a\n").paths == ["/a", "/b"]
+    }
+}

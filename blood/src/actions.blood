@@ -1,0 +1,158 @@
+/// Every command, the keys that run it, and how menus show it. `app.State.perform` carries them out.
+namespace actions
+
+/// Menus list the commands of a group in this order.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Open, Next, Previous, First, Last, Random, Reload, Slideshow
+    ZoomIn, ZoomOut, Fit, Actual, FitUpscale, FitMode, Smooth, ZoomLock, Checkerboard
+    FullScreen, AlwaysOnTop, LeaveFullScreen, RotateRight, RotateLeft, Mirror, Flip, Info, Details
+    Trash, ConfirmTrash, Restore, Reveal, CopyPath, CopyImage, Paste, Rename
+    Pause, NextFrame, Slower, Faster, NextPage, PreviousPage, SaveFrame
+}
+
+/// The menus, in the order of the menu bar.
+@derive(Copy, Eq, Show)
+pub enum Group { File, Edit, View, Go }
+
+/// What must be there for a command to do something.
+@derive(Copy, Eq, Show)
+pub enum Needs {
+    Nothing
+    /// A picture on screen, from a file or the clipboard.
+    Picture
+    /// A picture that is a file.
+    File
+    /// Other pictures in its folder.
+    Folder
+}
+
+pub struct Info {
+    action: Action
+    /// What settings.conf calls it.
+    name: str
+    title: str
+    group: Group
+    needs: Needs = .Picture
+    /// Whether a line separates it from what is above.
+    section: bool = false
+}
+
+pub const ALL: [Info; 41] = [
+    Info { action: .Open, name: "open", title: "Open…", group: .File, needs: .Nothing }
+    Info { action: .Next, name: "next", title: "Next Picture", group: .Go, needs: .Folder }
+    Info { action: .Previous, name: "previous", title: "Previous Picture", group: .Go, needs: .Folder }
+    Info { action: .First, name: "first", title: "First Picture", group: .Go, needs: .Folder, section: true }
+    Info { action: .Last, name: "last", title: "Last Picture", group: .Go, needs: .Folder }
+    Info { action: .Random, name: "random", title: "Random Picture", group: .Go, needs: .Folder }
+    Info { action: .Reload, name: "reload", title: "Reload", group: .File, needs: .File }
+    Info { action: .Slideshow, name: "slideshow", title: "Slideshow", group: .Go, needs: .Folder, section: true }
+    Info { action: .ZoomIn, name: "zoom_in", title: "Zoom In", group: .View }
+    Info { action: .ZoomOut, name: "zoom_out", title: "Zoom Out", group: .View }
+    Info { action: .Fit, name: "fit", title: "Fit to Window", group: .View }
+    Info { action: .Actual, name: "actual", title: "Actual Size", group: .View }
+    Info { action: .FitUpscale, name: "fit_upscale", title: "Fit Enlarges Small Pictures", group: .View, section: true }
+    Info { action: .FitMode, name: "fit_mode", title: "Next Fit Mode", group: .View }
+    Info { action: .Smooth, name: "smooth", title: "Smooth Pixels", group: .View }
+    Info { action: .ZoomLock, name: "zoom_lock", title: "Zoom Lock", group: .View }
+    Info { action: .Checkerboard, name: "checkerboard", title: "Checkerboard", group: .View }
+    Info { action: .FullScreen, name: "full_screen", title: "Full Screen", group: .View, needs: .Nothing, section: true }
+    Info { action: .AlwaysOnTop, name: "always_on_top", title: "Always on Top", group: .View, needs: .Nothing }
+    Info { action: .LeaveFullScreen, name: "leave_full_screen", title: "Leave Full Screen", group: .View, needs: .Nothing }
+    Info { action: .RotateRight, name: "rotate_right", title: "Rotate Right", group: .View, section: true }
+    Info { action: .RotateLeft, name: "rotate_left", title: "Rotate Left", group: .View }
+    Info { action: .Mirror, name: "mirror", title: "Mirror", group: .View }
+    Info { action: .Flip, name: "flip", title: "Flip", group: .View }
+    Info { action: .Info, name: "info", title: "Show Info", group: .View, section: true }
+    Info { action: .Details, name: "details", title: "Show EXIF Details", group: .View }
+    Info { action: .Trash, name: "trash", title: "Move to Trash", group: .File, needs: .File, section: true }
+    Info { action: .ConfirmTrash, name: "confirm_trash", title: "Confirm Move to Trash", group: .File, needs: .File }
+    Info { action: .Restore, name: "restore", title: "Put Back", group: .Edit, needs: .Nothing }
+    Info { action: .Reveal, name: "reveal", title: "Show in Finder", group: .File, needs: .File, section: true }
+    Info { action: .CopyPath, name: "copy_path", title: "Copy Path", group: .Edit, needs: .File, section: true }
+    Info { action: .CopyImage, name: "copy_image", title: "Copy Picture", group: .Edit }
+    Info { action: .Paste, name: "paste", title: "Paste", group: .Edit, needs: .Nothing }
+    Info { action: .Rename, name: "rename", title: "Rename…", group: .File, needs: .File }
+    Info { action: .Pause, name: "pause", title: "Pause Animation", group: .View, section: true }
+    Info { action: .NextFrame, name: "next_frame", title: "Next Frame", group: .View }
+    Info { action: .Slower, name: "slower", title: "Slower", group: .View }
+    Info { action: .Faster, name: "faster", title: "Faster", group: .View }
+    Info { action: .NextPage, name: "next_page", title: "Next Page", group: .Go, section: true }
+    Info { action: .PreviousPage, name: "previous_page", title: "Previous Page", group: .Go }
+    Info { action: .SaveFrame, name: "save_frame", title: "Save Frame As…", group: .File }
+]
+
+/// A key as AppKit names it: a character without its modifiers, or a code of a function key.
+@derive(Copy, Eq, Show)
+pub struct Shortcut { key: u32, cmd: bool = false, ctrl: bool = false, alt: bool = false, shift: bool = false }
+
+pub const TAB: u32 = 0x09
+pub const ENTER: u32 = 0x0D
+pub const ESCAPE: u32 = 0x1B
+pub const SPACE: u32 = 0x20
+pub const BACKSPACE: u32 = 0x7F
+pub const UP: u32 = 0xF700
+pub const DOWN: u32 = 0xF701
+pub const LEFT: u32 = 0xF702
+pub const RIGHT: u32 = 0xF703
+/// The others follow.
+pub const F1: u32 = 0xF704
+pub const DELETE: u32 = 0xF728
+pub const HOME: u32 = 0xF729
+pub const END: u32 = 0xF72B
+pub const PAGE_UP: u32 = 0xF72C
+pub const PAGE_DOWN: u32 = 0xF72D
+
+@derive(Copy, Eq, Show)
+pub struct Binding { key: Shortcut, action: Action }
+
+/// Menus show the first key of a command.
+pub const DEFAULTS: [Binding; 47] = [
+    Binding { key: Shortcut { key: 'o', cmd: true }, action: .Open }
+    Binding { key: Shortcut { key: RIGHT }, action: .Next }
+    Binding { key: Shortcut { key: LEFT }, action: .Previous }
+    Binding { key: Shortcut { key: SPACE }, action: .Next }
+    Binding { key: Shortcut { key: SPACE, shift: true }, action: .Previous }
+    Binding { key: Shortcut { key: HOME }, action: .First }
+    Binding { key: Shortcut { key: END }, action: .Last }
+    Binding { key: Shortcut { key: 'x' }, action: .Random }
+    Binding { key: Shortcut { key: F1 + 4 }, action: .Reload }
+    Binding { key: Shortcut { key: 'r', cmd: true, shift: true }, action: .Reload }
+    Binding { key: Shortcut { key: 's' }, action: .Slideshow }
+    Binding { key: Shortcut { key: '=' }, action: .ZoomIn }
+    Binding { key: Shortcut { key: '=', shift: true }, action: .ZoomIn }
+    Binding { key: Shortcut { key: '+' }, action: .ZoomIn }
+    Binding { key: Shortcut { key: '-' }, action: .ZoomOut }
+    Binding { key: Shortcut { key: '0' }, action: .Fit }
+    Binding { key: Shortcut { key: '1' }, action: .Actual }
+    Binding { key: Shortcut { key: 'u' }, action: .FitUpscale }
+    Binding { key: Shortcut { key: 'w' }, action: .FitMode }
+    Binding { key: Shortcut { key: 'p' }, action: .Smooth }
+    Binding { key: Shortcut { key: 'z' }, action: .ZoomLock }
+    Binding { key: Shortcut { key: 'b' }, action: .Checkerboard }
+    Binding { key: Shortcut { key: 'f' }, action: .FullScreen }
+    Binding { key: Shortcut { key: 't' }, action: .AlwaysOnTop }
+    Binding { key: Shortcut { key: ESCAPE }, action: .LeaveFullScreen }
+    Binding { key: Shortcut { key: 'r' }, action: .RotateRight }
+    Binding { key: Shortcut { key: 'l' }, action: .RotateLeft }
+    Binding { key: Shortcut { key: 'm' }, action: .Mirror }
+    Binding { key: Shortcut { key: 'v' }, action: .Flip }
+    Binding { key: Shortcut { key: 'i' }, action: .Info }
+    Binding { key: Shortcut { key: 'e' }, action: .Details }
+    Binding { key: Shortcut { key: DELETE }, action: .Trash }
+    Binding { key: Shortcut { key: BACKSPACE, cmd: true }, action: .Trash }
+    Binding { key: Shortcut { key: ENTER }, action: .ConfirmTrash }
+    Binding { key: Shortcut { key: 'z', cmd: true }, action: .Restore }
+    Binding { key: Shortcut { key: 'r', cmd: true }, action: .Reveal }
+    Binding { key: Shortcut { key: 'c', cmd: true, shift: true }, action: .CopyPath }
+    Binding { key: Shortcut { key: 'c', cmd: true }, action: .CopyImage }
+    Binding { key: Shortcut { key: 'v', cmd: true }, action: .Paste }
+    Binding { key: Shortcut { key: F1 + 1 }, action: .Rename }
+    Binding { key: Shortcut { key: 'k' }, action: .Pause }
+    Binding { key: Shortcut { key: '.' }, action: .NextFrame }
+    Binding { key: Shortcut { key: '[' }, action: .Slower }
+    Binding { key: Shortcut { key: ']' }, action: .Faster }
+    Binding { key: Shortcut { key: DOWN, alt: true }, action: .NextPage }
+    Binding { key: Shortcut { key: UP, alt: true }, action: .PreviousPage }
+    Binding { key: Shortcut { key: 's', cmd: true, shift: true }, action: .SaveFrame }
+]

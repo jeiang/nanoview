@@ -1,0 +1,107 @@
+/// A binary property list, read in place: text, flags, arrays and dictionaries, which is what Finder's view settings
+/// hold. An object is named by its number.
+namespace bplist
+
+pub struct Plist {
+    bytes: [u8]
+    /// Where the objects end and the trailer begins.
+    end: u64
+    offset_size: u64
+    ref_size: u64
+    count: u64
+    top: u64
+    table: u64
+}
+
+priv const TRAILER: u64 = 32
+/// No settings of Finder come near this, so a larger dictionary is damaged.
+priv const KEYS_MAX: u64 = 4096
+
+pub fn parse(bytes: [u8]) -> Option<Plist> {
+    if bytes.len() < 8 + TRAILER || !bytes.starts_with(b"bplist00") { return .None }
+    let end = bytes.len() - TRAILER
+    let p = Plist {
+        bytes
+        end
+        offset_size: bytes[end + 6].to_u64()
+        ref_size: bytes[end + 7].to_u64()
+        count: std.bytes.load_u64_be(bytes, end + 8)
+        top: std.bytes.load_u64_be(bytes, end + 16)
+        table: std.bytes.load_u64_be(bytes, end + 24)
+    }
+    let sizes_fit = p.offset_size >= 1 && p.offset_size <= 8 && p.ref_size >= 1 && p.ref_size <= 8
+    if !sizes_fit || p.top >= p.count || p.table > end || p.count > (end - p.table) / p.offset_size { return .None }
+    .Some(p)
+}
+
+/// The big-endian number of `size` bytes at `at`.
+priv fn Plist.number(p: Plist, at: u64, size: u64) -> Option<u64> {
+    if at > p.end || p.end - at < size { return .None }
+    let value: u64 = 0
+    for byte in p.bytes[at..at + size] { value = value << 8 | byte.to_u64() }
+    .Some(value)
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Simple, Text, Array, Dictionary, Other }
+
+/// `count` is the length in items or bytes, and for a simple object says which it is.
+@derive(Copy)
+priv struct Object { kind: Kind, count: u64, data: u64 }
+
+priv fn Plist.object(p: Plist, object: u64) -> Option<Object> {
+    if object >= p.count { return .None }
+    let at = p.number(p.table + object * p.offset_size, p.offset_size)?
+    let marker = p.number(at, 1)?
+    let kind: Kind = match marker >> 4 {
+        0x0 => .Simple
+        0x5 => .Text
+        0xA => .Array
+        0xD => .Dictionary
+        _ => .Other
+    }
+    if marker & 15 != 15 || kind == .Simple { return .Some(Object { kind, count: marker & 15, data: at + 1 }) }
+    // The count did not fit, so it follows as an integer object.
+    let integer = p.number(at + 1, 1)?
+    if integer >> 4 != 1 || integer & 15 > 3 { return .None }
+    let size: u64 = 1 << (integer & 15)
+    .Some(Object { kind, count: p.number(at + 2, size)?, data: at + 2 + size })
+}
+
+/// Text in ASCII, which is all that Finder's names for things use.
+pub fn Plist.text(p: Plist, object: u64) -> Option<[u8]> {
+    let found = p.object(object)?
+    if found.kind != .Text || found.data > p.end || p.end - found.data < found.count { return .None }
+    .Some(p.bytes[found.data..found.data + found.count])
+}
+
+pub fn Plist.flag(p: Plist, object: u64) -> Option<bool> {
+    let found = p.object(object)?
+    if found.kind != .Simple || found.count != 8 && found.count != 9 { return .None }
+    .Some(found.count == 9)
+}
+
+priv fn Plist.reference(p: Plist, list: Object, index: u64) -> Option<u64> {
+    // Both stay below the size of the file, so nothing overflows.
+    if index > p.end { return .None }
+    p.number(list.data + index * p.ref_size, p.ref_size)
+}
+
+/// The value of `key` in a dictionary.
+pub fn Plist.value(p: Plist, dictionary: u64, key: [u8]) -> Option<u64> {
+    let found = p.object(dictionary)?
+    if found.kind != .Dictionary || found.count > KEYS_MAX { return .None }
+    for i in 0..found.count {
+        let name = p.reference(found, i)?
+        if p.text(name) is .Some(text) && text.eq(key) { return p.reference(found, found.count + i) }
+    }
+    .None
+}
+
+/// How many items an array has, or `.None` for anything else.
+pub fn Plist.len(p: Plist, array: u64) -> Option<u64> {
+    let found = p.object(array)?
+    if found.kind == .Array { .Some(found.count) } else { .None }
+}
+
+pub fn Plist.item(p: Plist, array: u64, index: u64) -> Option<u64> { p.reference(p.object(array)?, index) }

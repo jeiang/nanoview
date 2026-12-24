@@ -1,0 +1,42 @@
+/// The files and folders that were opened last: a text file with one path per line, newest first.
+namespace recent
+
+pub const PATHS_MAX: u64 = 10
+priv const SIZE_MAX: u64 = 64 * 1024
+
+pub struct Recent { paths: Vec<str> = [] }
+
+/// Puts `path` first. The oldest goes if there are too many.
+pub fn Recent.add(mut r: Recent, path: str) {
+    // A line cannot hold it.
+    if path.contains("\n") { return }
+    r.paths.retain { known => known != path }
+    let paths: Vec<str> = [path.clone()]
+    for known in r.paths { if paths.len() < PATHS_MAX { paths.push(known.clone()) } }
+    r.paths = paths
+}
+
+pub fn parse(text: str) -> Recent {
+    let r = Recent {}
+    for line in text.split("\n") {
+        let path = std.text.trim_end(line)
+        if path.starts_with("/") && !r.paths.contains(path) && r.paths.len() < PATHS_MAX { r.paths.push(path) }
+    }
+    r
+}
+
+/// A missing file is an empty list.
+pub fn load(dir: str) -> Recent needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(std.path.join(dir, "recent"), SIZE_MAX)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Recent {}
+        _ => ?
+    }
+    parse(std.text.from_utf8_lossy(bytes))
+}
+
+pub fn Recent.save(r: Recent, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for path in r.paths { text.push("$path\n") }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "recent"), text)?
+}

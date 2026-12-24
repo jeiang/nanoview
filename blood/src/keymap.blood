@@ -1,0 +1,120 @@
+/// The keys in effect: the default ones, and then those of the `key.<action> = <keys>` lines of settings.conf.
+namespace keymap
+
+/// `line` is where settings.conf binds the key, or 0 for a default.
+@derive(Copy)
+priv struct Bound { binding: actions.Binding, line: u64 }
+
+pub struct Keymap { bound: Vec<Bound> }
+
+pub fn Keymap.new() -> Keymap {
+    let k = Keymap { bound: [] }
+    for binding in actions.DEFAULTS { k.bound.push(Bound { binding, line: 0 }) }
+    k
+}
+
+pub fn Keymap.action(k: Keymap, key: actions.Shortcut) -> Option<actions.Action> {
+    for bound in k.bound { if bound.binding.key == key { return .Some(bound.binding.action) } }
+    .None
+}
+
+/// The key that menus show.
+pub fn Keymap.first(k: Keymap, action: actions.Action) -> Option<actions.Shortcut> {
+    for bound in k.bound { if bound.binding.action == action { return .Some(bound.binding.key) } }
+    .None
+}
+
+/// Replaces the keys of the action that is called `name` with those in `value`, which may name none. A line with a
+/// mistake changes nothing.
+pub fn Keymap.rebind(mut k: Keymap, name: str, value: str, line: u64) -> Option<settings.Reason> {
+    let .Some(index) = actions.ALL.find_index({ info => info.name == name }) else { return .Some(.UnknownAction) }
+    let action = actions.ALL[index].action
+    let keys: Vec<actions.Shortcut> = []
+    if !value.is_empty() {
+        for part in value.split(",") {
+            let .Some(key) = parse(part) else { return .Some(.BadKeyName) }
+            keys.push(key)
+        }
+    }
+    k.bound.retain { bound => bound.binding.action != action }
+    for key in keys { k.bound.push(Bound { binding: actions.Binding { key, action }, line }) }
+    .None
+}
+
+/// Of a key that is bound twice, keeps the later binding. Answers the line of the first one that won.
+pub fn Keymap.settle(mut k: Keymap) -> Option<u64> {
+    let first: Option<u64> = .None
+    let i: u64 = 0
+    while i < k.bound.len() {
+        let later: Option<u64> = .None
+        for j in i + 1..k.bound.len() {
+            if k.bound[j].binding.key == k.bound[i].binding.key {
+                later = .Some(k.bound[j].line)
+                break
+            }
+        }
+        if later is .Some(line) {
+            if first.is_none() { first = .Some(line) }
+            let _ = k.bound.try_remove(i)
+        } else { i += 1 }
+    }
+    first
+}
+
+priv struct Named { name: str, key: u32 }
+
+priv const NAMED: [Named; 17] = [
+    Named { name: "space", key: actions.SPACE }
+    Named { name: "enter", key: actions.ENTER }
+    Named { name: "return", key: actions.ENTER }
+    Named { name: "escape", key: actions.ESCAPE }
+    Named { name: "esc", key: actions.ESCAPE }
+    Named { name: "tab", key: actions.TAB }
+    Named { name: "backspace", key: actions.BACKSPACE }
+    Named { name: "delete", key: actions.DELETE }
+    Named { name: "left", key: actions.LEFT }
+    Named { name: "right", key: actions.RIGHT }
+    Named { name: "up", key: actions.UP }
+    Named { name: "down", key: actions.DOWN }
+    Named { name: "home", key: actions.HOME }
+    Named { name: "end", key: actions.END }
+    Named { name: "pageup", key: actions.PAGE_UP }
+    Named { name: "pagedown", key: actions.PAGE_DOWN }
+    Named { name: "plus", key: '+' }
+]
+
+/// Reads `cmd+shift+r`, `F5`, `space` or `shift++`. Modifiers come in any order, and nothing depends on case.
+pub fn parse(text: str) -> Option<actions.Shortcut> {
+    let left = std.text.ascii_lower_str(text.trim())
+    let key = actions.Shortcut { key: 0 }
+    loop {
+        if left.starts_with("cmd+") && !key.cmd {
+            key.cmd = true
+            left = left[4..].clone()
+        } else if left.starts_with("ctrl+") && !key.ctrl {
+            key.ctrl = true
+            left = left[5..].clone()
+        } else if left.starts_with("shift+") && !key.shift {
+            key.shift = true
+            left = left[6..].clone()
+        } else if (left.starts_with("alt+") || left.starts_with("opt+")) && !key.alt {
+            key.alt = true
+            left = left[4..].clone()
+        } else if left.starts_with("option+") && !key.alt {
+            key.alt = true
+            left = left[7..].clone()
+        } else { break }
+    }
+    key.key = parse_key(left)?
+    .Some(key)
+}
+
+priv fn parse_key(name: str) -> Option<u32> {
+    for named in NAMED { if named.name == name { return .Some(named.key) } }
+    if name.len() >= 2 && name.starts_with("f") {
+        return .Some(actions.F1 - 1 + settings.number(name[1..], 1, 12)?.to_u32())
+    }
+    // In settings.conf a `#` starts a comment and a `,` separates keys.
+    if name.len() != 1 || name.byte(0) <= ' ' || name.byte(0) > '~' || name == "#" || name == "," { return .None }
+    .Some(name.byte(0).to_u32())
+}

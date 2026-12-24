@@ -1,0 +1,108 @@
+/// Where the picture sits in the window. Lengths are points, and y grows downward.
+namespace viewport
+
+@derive(Copy, Eq, Show)
+pub enum Fit { Whole, Width, Height, Fill }
+
+/// The zoom in device pixels per picture pixel: 3200 % and 10 %.
+pub const ZOOM_MAX: f64 = 32.0
+pub const ZOOM_MIN: f64 = 0.1
+/// Keeps every scale above zero, also while the window has no size.
+priv const SCALE_MIN: f64 = 0.0001
+
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    /// The size of the picture in pixels, after quarter turns.
+    width: f64
+    height: f64
+    view_width: f64 = 0.0
+    view_height: f64 = 0.0
+    /// Device pixels per point.
+    density: f64 = 1.0
+    /// Points per picture pixel.
+    scale: f64 = 1.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// Whether the scale follows the window.
+    fitted: bool = true
+    fit: Fit = .Whole
+    /// Whether to fit may enlarge.
+    upscale: bool = false
+}
+
+pub fn Viewport.scale_fit(v: Viewport) -> f64 {
+    let across = v.view_width / v.width
+    let down = v.view_height / v.height
+    let scale = match v.fit {
+        .Whole => across.min(down)
+        .Width => across
+        .Height => down
+        .Fill => across.max(down)
+    }
+    let most = if v.upscale { ZOOM_MAX } else { 1.0 }
+    scale.min(most / v.density).max(SCALE_MIN)
+}
+
+/// 10 %, or less for a picture so large that it takes less to fit.
+pub fn Viewport.scale_min(v: Viewport) -> f64 { (ZOOM_MIN / v.density).min(v.scale_fit()) }
+
+pub fn Viewport.scale_max(v: Viewport) -> f64 { ZOOM_MAX / v.density }
+
+pub fn Viewport.resize(mut v: Viewport, width: f64, height: f64, density: f64) {
+    v.view_width = width
+    v.view_height = height
+    v.density = density
+    v.settle()
+}
+
+/// Brings the scale and the position back within their limits.
+pub fn Viewport.settle(mut v: Viewport) {
+    if v.fitted { v.scale = v.scale_fit() }
+    v.scale = v.scale.clamp(v.scale_min(), v.scale_max())
+    v.x = place(v.x, v.width * v.scale, v.view_width)
+    v.y = place(v.y, v.height * v.scale, v.view_height)
+}
+
+/// Centers what is smaller than the window, and leaves no gap at an edge beside what is larger.
+priv fn place(position: f64, extent: f64, view_extent: f64) -> f64 {
+    if extent <= view_extent { (view_extent - extent) / 2.0 } else { position.clamp(view_extent - extent, 0.0) }
+}
+
+/// Zooms so that the picture stays put under the point, unless it would leave a gap at an edge.
+pub fn Viewport.zoom(mut v: Viewport, x: f64, y: f64, factor: f64) {
+    let scale = (v.scale * factor).clamp(v.scale_min(), v.scale_max())
+    v.x = x - (x - v.x) * scale / v.scale
+    v.y = y - (y - v.y) * scale / v.scale
+    v.scale = scale
+    v.fitted = false
+    v.settle()
+}
+
+pub fn Viewport.pan(mut v: Viewport, x: f64, y: f64) {
+    v.x += x
+    v.y += y
+    v.settle()
+}
+
+pub fn Viewport.to_fit(mut v: Viewport) {
+    v.fitted = true
+    v.settle()
+}
+
+/// One device pixel per picture pixel.
+pub fn Viewport.to_actual(mut v: Viewport) { v.zoom(v.view_width / 2.0, v.view_height / 2.0, 1.0 / v.density / v.scale) }
+
+pub fn Viewport.toggle(mut v: Viewport) { if v.fitted && v.scale_fit() < 1.0 / v.density { v.to_actual() } else { v.to_fit() } }
+
+/// Takes over the scale of another picture, and what share of it was at the center of the window.
+pub fn Viewport.carry(mut v: Viewport, previous: Viewport) {
+    let across = (previous.view_width / 2.0 - previous.x) / (previous.width * previous.scale)
+    let down = (previous.view_height / 2.0 - previous.y) / (previous.height * previous.scale)
+    v.fitted = false
+    v.scale = previous.scale.clamp(v.scale_min(), v.scale_max())
+    v.x = v.view_width / 2.0 - across * v.width * v.scale
+    v.y = v.view_height / 2.0 - down * v.height * v.scale
+    v.settle()
+}
+
+pub fn Viewport.percent(v: Viewport) -> u64 { (v.scale * v.density * 100.0).round().to_u64() }

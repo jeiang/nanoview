@@ -1,0 +1,177 @@
+/// The order in which Finder shows a folder, read from `.DS_Store`: a file with blocks of memory in it, some of which are
+/// the nodes of a B-tree of records. All numbers are big-endian. The settings of a folder are records under its name in
+/// the file of its parent, or under "." in its own.
+namespace ds_store
+
+priv const SIZE_MAX: u64 = 4 * 1024 * 1024
+/// A tree deeper than this, or with more records, is damaged and might not end.
+priv const DEPTH_MAX: u64 = 8
+priv const RECORDS_MAX: u64 = 65536
+
+/// By name if Finder has no other settings for `dir`.
+pub fn detect(dir: str) -> folder.Order needs { std.sys.Fs } {
+    if (try std.path.parent(dir)).ok() is .Some(parent) && (try std.path.file_name(dir)).ok() is .Some(name) {
+        if order_in(parent, name) is .Some(order) { return order }
+    }
+    order_in(dir, ".") ?? folder.Order {}
+}
+
+priv fn order_in(dir: str, name: str) -> Option<folder.Order> needs { std.sys.Fs } {
+    let .Some(bytes) = (try std.sys.Fs.read_regular_bounded(std.path.join(dir, ".DS_Store"), SIZE_MAX)).ok() else { return .None }
+    order_for(bytes, name)
+}
+
+priv struct Store { bytes: [u8], addresses: u64, count: u64 }
+
+priv fn word(bytes: [u8], at: u64) -> Option<u64> {
+    if at > bytes.len() || bytes.len() - at < 4 { return .None }
+    .Some(std.bytes.load_u32_be(bytes, at).to_u64())
+}
+
+/// Where a block starts and ends in the file.
+priv fn Store.block(s: Store, number: u64) -> Option<(u64, u64)> {
+    if number >= s.count { return .None }
+    let address = word(s.bytes, s.addresses + number * 4)?
+    let start = (address & 0xFFFF_FFE0) + 4
+    let size: u64 = 1 << (address & 31)
+    if start > s.bytes.len() || s.bytes.len() - start < size { return .None }
+    .Some((start, start + size))
+}
+
+/// The settings for the folder that has `name` in this file.
+pub fn order_for(bytes: [u8], name: str) -> Option<folder.Order> {
+    if !bytes.starts_with(b"\x00\x00\x00\x01Bud1") { return .None }
+    let root = word(bytes, 8)? + 4
+    let store = Store { bytes, addresses: root + 8, count: word(bytes, root)? }
+    let (top, _) = store.block(store.tree()?)?
+    let views = Views {}
+    let wanted = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(name) { wanted.push_u16_be(unit) }
+    store.walk(word(bytes, top)?, wanted, mut views)?
+    if views.shows_icons && views.icons is .Some(icons) { return .Some(from_icons(icons)) }
+    if views.list_new is .Some(list) { return .Some(from_list(list)) }
+    if views.list_old is .Some(list) { return .Some(from_list(list)) }
+    .Some(from_icons(views.icons?))
+}
+
+/// The number of the block that describes the tree. A directory lists it as "DSDB", after the addresses, whose array
+/// always has a multiple of 256 places.
+priv fn Store.tree(s: Store) -> Option<u64> {
+    let at = s.addresses + (s.count + 255) / 256 * 1024
+    let left = word(s.bytes, at)?
+    at += 4
+    while left > 0 {
+        if at >= s.bytes.len() { return .None }
+        let end = at + 1 + s.bytes[at].to_u64()
+        let number = word(s.bytes, end)?
+        if s.bytes[at + 1..end].eq(b"DSDB") { return .Some(number) }
+        at = end + 4
+        left -= 1
+    }
+    .None
+}
+
+/// The settings of one folder that are about its order.
+priv struct Views {
+    shows_icons: bool = false
+    list_new: Option<[u8]> = .None
+    list_old: Option<[u8]> = .None
+    icons: Option<[u8]> = .None
+}
+
+priv struct Record { name: [u8], code: [u8], data: [u8], end: u64 }
+
+priv fn record(bytes: [u8], at: u64) -> Option<Record> {
+    let name_end = at + 4 + word(bytes, at)? * 2
+    let data = name_end + 8
+    if data > bytes.len() { return .None }
+    let size: u64 = match bytes[name_end + 4..data] {
+        kind if kind.eq(b"bool") => 1
+        kind if kind.eq(b"long") || kind.eq(b"shor") || kind.eq(b"type") => 4
+        kind if kind.eq(b"comp") || kind.eq(b"dutc") => 8
+        kind if kind.eq(b"blob") => word(bytes, data)?
+        kind if kind.eq(b"ustr") => word(bytes, data)? * 2
+        _ => return .None
+    }
+    if bytes[name_end + 4..data].eq(b"blob") || bytes[name_end + 4..data].eq(b"ustr") { data += 4 }
+    if data > bytes.len() || bytes.len() - data < size { return .None }
+    .Some(Record { name: bytes[at + 4..name_end], code: bytes[name_end..name_end + 4], data: bytes[data..data + size], end: data + size })
+}
+
+@derive(Copy)
+priv struct Node { block: u64, position: u64 = 0, at: u64 = 0 }
+
+/// Visits every record, and keeps the settings of the folder called `wanted`. Answers `.None` if the tree is damaged.
+priv fn Store.walk(s: Store, root: u64, wanted: [u8], mut views: Views) -> Option<()> {
+    let path: Vec<Node> = [Node { block: root }]
+    let steps: u64 = 0
+    while !path.is_empty() {
+        steps += 1
+        if steps > RECORDS_MAX * 2 { return .None }
+        let last = path.len() - 1
+        let node = path[last]
+        let (start, end) = s.block(node.block)?
+        let rightmost = word(s.bytes, start)?
+        if node.position == 0 { node.at = start + 8 }
+        if node.position == word(s.bytes, start + 4)? {
+            // A leaf is done. An inner node goes on with its rightmost child.
+            if rightmost == 0 { path.truncate(last) } else { path[last] = Node { block: rightmost } }
+            continue
+        }
+        let child = if rightmost == 0 { 0 } else { word(s.bytes, node.at)? }
+        let found = record(s.bytes, if rightmost == 0 { node.at } else { node.at + 4 })?
+        if found.end > end { return .None }
+        if found.name.eq(wanted) {
+            if found.code.eq(b"vstl") { views.shows_icons = found.data.eq(b"icnv") }
+            if found.code.eq(b"lsvC") { views.list_new = .Some(found.data) }
+            if found.code.eq(b"lsvp") { views.list_old = .Some(found.data) }
+            if found.code.eq(b"icvp") { views.icons = .Some(found.data) }
+        }
+        path[last] = Node { block: node.block, position: node.position + 1, at: found.end }
+        if rightmost != 0 {
+            if path.len() == DEPTH_MAX { return .None }
+            path.push(Node { block: child })
+        }
+    }
+    .Some(())
+}
+
+/// An order that Finder names, in the direction in which it starts out.
+priv fn order_named(name: [u8]) -> folder.Order {
+    let key: folder.Key = match name {
+        n if n.eq(b"kind") => .Kind
+        n if n.eq(b"size") => .Size
+        n if n.eq(b"dateModified") => .Modified
+        n if n.eq(b"dateCreated") => .Created
+        n if n.eq(b"dateAdded") => .Added
+        _ => .Name
+    }
+    folder.Order { key, ascending: key == .Name || key == .Kind }
+}
+
+priv fn from_icons(blob: [u8]) -> folder.Order { icons_order(blob) ?? folder.Order {} }
+
+priv fn icons_order(blob: [u8]) -> Option<folder.Order> {
+    let p = bplist.parse(blob)?
+    .Some(order_named(p.text(p.value(p.top, b"arrangeBy")?)?))
+}
+
+priv fn from_list(blob: [u8]) -> folder.Order {
+    let .Some(p) = bplist.parse(blob) else { return folder.Order {} }
+    let .Some(column) = list_column(p) else { return folder.Order {} }
+    let order = order_named(column)
+    folder.Order { key: order.key, ascending: column_ascends(p, column) ?? order.ascending }
+}
+
+priv fn list_column(p: bplist.Plist) -> Option<[u8]> { p.text(p.value(p.top, b"sortColumn")?) }
+
+/// The columns are a dictionary by their names, or in newer files an array.
+priv fn column_ascends(p: bplist.Plist, column: [u8]) -> Option<bool> {
+    let columns = p.value(p.top, b"columns")?
+    let .Some(count) = p.len(columns) else { return p.flag(p.value(p.value(columns, column)?, b"ascending")?) }
+    for i in 0..std.num.min(count, 64) {
+        let item = p.item(columns, i)?
+        if p.value(item, b"identifier") is .Some(name) && p.text(name) is .Some(text) && text.eq(column) { return p.flag(p.value(item, b"ascending")?) }
+    }
+    .None
+}

@@ -1,0 +1,103 @@
+/// The pictures of a folder, in the order in which they are shown.
+namespace folder
+
+@derive(Copy, Eq, Show)
+pub enum Key { Name, Kind, Size, Modified, Created, Added }
+
+@derive(Copy, Eq, Show)
+pub struct Order { key: Key = .Name, ascending: bool = true }
+
+/// `value` is the size or the date that the folder is sorted by.
+pub struct Entry { name: str, value: i64 = 0 }
+
+pub struct Folder { entries: Vec<Entry> = [] }
+
+/// What ImageIO reads, by extension. Camera files are left out where only a small preview would show.
+pub const EXTENSIONS: [str; 39] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "gif", "heic", "heif", "webp", "avif", "tif", "tiff", "bmp", "ico", "jp2", "psd", "icns", "tga", "exr", "sgi"
+    "pbm", "jxl", "mpo", "pict", "pct", "dng", "cr3", "rw2", "rwl", "3fr", "qoi", "arw", "erf", "fff", "nef", "nrw", "pef", "sr2", "srf"
+]
+
+pub fn is_picture_name(name: str) -> bool {
+    if name.starts_with(".") { return false }
+    let extension = extension_of(name)
+    !extension.is_empty() && EXTENSIONS.any({ known => std.text.eq_ignore_ascii_case(known, extension) })
+}
+
+/// What follows the last dot, or nothing.
+pub fn extension_of(name: str) -> str { if std.bytes.rfind_byte(name, '.') is .Some(dot) { name[dot + 1..].clone() } else { "" } }
+
+pub fn Folder.len(f: Folder) -> u64 { f.entries.len() }
+
+pub fn Folder.name(f: Folder, index: u64) -> view str { f.entries[index].name }
+
+pub fn Folder.find(f: Folder, name: str) -> Option<u64> { f.entries.find_index { entry => entry.name == name } }
+
+pub fn Folder.sort(mut f: Folder, order: Order) {
+    f.entries.sort_unstable_by { a, b =>
+        let by_key = match order.key {
+            .Name => natural_cmp(a.name, b.name)
+            .Kind => std.text.cmp(std.text.ascii_lower_str(extension_of(a.name)), std.text.ascii_lower_str(extension_of(b.name)))
+            _ => a.value.cmp(b.value)
+        }
+        // Only the key is reversed. Among equals the names always ascend.
+        if by_key != .Equal { return if order.ascending { by_key } else { by_key.reverse() } }
+        natural_cmp(a.name, b.name)
+    }
+}
+
+/// Puts the pictures in an order that only `seed` decides, each as likely as the others.
+pub fn Folder.shuffle(mut f: Folder, seed: u64) {
+    let state = seed
+    for left in 1..f.entries.len() {
+        let last = f.entries.len() - left
+        state = next_random(state)
+        f.entries.swap(last, state % (last + 1))
+    }
+}
+
+/// Xorshift. What is not zero stays so.
+@overflow(wrap)
+pub fn next_random(state: u64) -> u64 requires state != 0 {
+    let x = state ^ (state << 13)
+    x = x ^ (x >> 7)
+    x ^ (x << 17)
+}
+
+/// Compares without case, and runs of digits by their value. Equals go by length and then by bytes, so only the same
+/// name is equal.
+pub fn natural_cmp(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if std.text.is_ascii_digit(a[i]) && std.text.is_ascii_digit(b[j]) {
+            let x = digits(a, i)
+            let y = digits(b, j)
+            i += x.zeros + x.len
+            j += y.zeros + y.len
+            if x.len != y.len { return x.len.cmp(y.len) }
+            let by_value = std.bytes.cmp(a[i - x.len..i], b[j - y.len..j])
+            if by_value != .Equal { return by_value }
+            continue
+        }
+        let x = std.text.ascii_lower(a[i])
+        let y = std.text.ascii_lower(b[j])
+        if x != y { return x.cmp(y) }
+        i += 1
+        j += 1
+    }
+    if a.len() - i != b.len() - j { return (a.len() - i).cmp(b.len() - j) }
+    std.bytes.cmp(a, b)
+}
+
+@derive(Copy)
+priv struct Digits { zeros: u64, len: u64 }
+
+/// The run of digits at `from`: how many leading zeros it has, and how many digits follow them.
+priv fn digits(name: [u8], from: u64) -> Digits {
+    let at = from
+    while at < name.len() && name[at] == '0' { at += 1 }
+    let zeros = at - from
+    while at < name.len() && std.text.is_ascii_digit(name[at]) { at += 1 }
+    Digits { zeros, len: at - from - zeros }
+}

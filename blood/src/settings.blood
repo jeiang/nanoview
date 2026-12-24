@@ -1,0 +1,183 @@
+/// What settings.conf can say. The file is read once, at the start, and never written.
+namespace settings
+
+@derive(Copy, Eq, Show)
+pub enum AfterTrash { Next, Previous }
+/// When the window takes the size of the picture.
+@derive(Copy, Eq, Show)
+pub enum WindowFit { Always, First, Never }
+@derive(Copy, Eq, Show)
+pub enum Title { Name, NamePosition, Full, None }
+/// `System` is the order in which Finder shows the folder.
+@derive(Copy, Eq, Show)
+pub enum Sort { System, Random, By(folder.Key) }
+@derive(Copy, Eq, Show)
+pub struct Color { red: u8, green: u8, blue: u8 }
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    fit_mode: viewport.Fit = .Whole
+    fit_upscale: bool = false
+    smooth: bool = true
+    zoom_lock: bool = false
+    checkerboard: bool = false
+    zoom_step_percent: u64 = 25
+    wraps: bool = true
+    slideshow_seconds: u64 = 5
+    slideshow_reverse: bool = false
+    trash_confirm: bool = false
+    after_trash: AfterTrash = .Next
+    /// `.None` is the color that windows have.
+    background: Option<Color> = .None
+    window_fit: WindowFit = .Always
+    window_min_percent: u64 = 0
+    window_max_percent: u64 = 80
+    sort: Sort = .System
+    sort_descending: bool = false
+    title: Title = .Name
+    always_on_top: bool = false
+    recent: bool = true
+    single_instance: bool = false
+    animation: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reason { UnknownKey, BadValue, MissingEquals, TooLong, Unreadable, UnknownAction, BadKeyName, KeyBoundTwice, WindowMinAboveMax }
+
+pub fn Reason.text(reason: Reason) -> str {
+    match reason {
+        .UnknownKey => "unknown key"
+        .BadValue => "bad value"
+        .MissingEquals => "expected key = value"
+        .TooLong => "file too long"
+        .Unreadable => "cannot be read"
+        .UnknownAction => "unknown action"
+        .BadKeyName => "bad key name"
+        .KeyBoundTwice => "key bound to two actions"
+        .WindowMinAboveMax => "window_min_percent above window_max_percent"
+    }
+}
+
+/// `line` 0 is the file as a whole.
+@derive(Copy, Eq, Show)
+pub struct Problem { line: u64, reason: Reason }
+
+pub fn Problem.text(p: Problem) -> str { if p.line == 0 { "settings.conf: ${p.reason.text()}" } else { "settings.conf line ${p.line}: ${p.reason.text()}" } }
+
+priv const SIZE_MAX: u64 = 16 * 1024
+
+/// Reads settings.conf in `dir`, if there is one, and answers the first thing that is wrong with it.
+pub fn load(dir: str, mut s: Settings, mut keys: keymap.Keymap) -> Option<Problem> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "settings.conf")
+    let read = try std.sys.Fs.read_regular_bounded(path, SIZE_MAX + 1)
+    match read {
+        .Ok(bytes) => if bytes.len() > SIZE_MAX { .Some(Problem { line: 0, reason: .TooLong }) } else { parse(std.text.from_utf8_lossy(bytes), mut s, mut keys) }
+        .Err(e) => if e.kind is .NotFound { .None } else { .Some(Problem { line: 0, reason: .Unreadable }) }
+    }
+}
+
+/// A line with a mistake changes nothing, and the lines after it still count.
+pub fn parse(text: str, mut s: Settings, mut keys: keymap.Keymap) -> Option<Problem> {
+    let first: Option<Problem> = .None
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        if parse_line(line, number, mut s, mut keys) is .Some(reason) && first.is_none() { first = .Some(Problem { line: number, reason }) }
+    }
+    let twice = keys.settle()
+    if s.window_min_percent > s.window_max_percent {
+        s.window_min_percent = Settings {}.window_min_percent
+        s.window_max_percent = Settings {}.window_max_percent
+        if first.is_none() { first = .Some(Problem { line: 0, reason: .WindowMinAboveMax }) }
+    }
+    if first.is_none() && twice is .Some(line) { first = .Some(Problem { line, reason: .KeyBoundTwice }) }
+    first
+}
+
+priv fn parse_line(raw: str, number: u64, mut s: Settings, mut keys: keymap.Keymap) -> Option<Reason> {
+    let line = raw[..comment_start(raw)].trim()
+    if line.is_empty() { return .None }
+    let .Some(equals) = (try line.find("=")).ok() else { return .Some(.MissingEquals) }
+    let key = line[..equals].trim()
+    let value = line[equals + 1..].trim()
+    if key.starts_with("key.") { return keys.rebind(key[4..].clone(), value, number) }
+    s.set(key, value)
+}
+
+/// A `#` starts a comment, except where a value starts: there it is a color.
+priv fn comment_start(raw: str) -> u64 {
+    let .Some(hash) = (try raw.find("#")).ok() else { return raw.len() }
+    let .Some(equals) = (try raw.find("=")).ok() else { return hash }
+    if equals > hash || !raw[equals + 1..hash].trim().is_empty() { return hash }
+    (try raw.find_from("#", hash + 1)).ok() ?? raw.len()
+}
+
+priv fn Settings.set(mut s: Settings, key: str, value: str) -> Option<Reason> {
+    let good = match key {
+        "fit_mode" => put(mut s.fit_mode, match value { "whole" => .Some(.Whole), "width" => .Some(.Width), "height" => .Some(.Height), "fill" => .Some(.Fill), _ => .None })
+        "fit_upscale" => put(mut s.fit_upscale, flag(value))
+        "smooth" => put(mut s.smooth, flag(value))
+        "zoom_lock" => put(mut s.zoom_lock, flag(value))
+        "checkerboard" => put(mut s.checkerboard, flag(value))
+        "zoom_step_percent" => put(mut s.zoom_step_percent, number(value, 1, 400))
+        "loop" => put(mut s.wraps, flag(value))
+        "slideshow_seconds" => put(mut s.slideshow_seconds, number(value, 1, 3600))
+        "slideshow_reverse" => put(mut s.slideshow_reverse, flag(value))
+        "trash_confirm" => put(mut s.trash_confirm, flag(value))
+        "after_trash" => put(mut s.after_trash, match value { "next" => .Some(.Next), "previous" => .Some(.Previous), _ => .None })
+        "background" => if value == "theme" { put(mut s.background, .Some(.None)) } else {
+            let parsed = color(value)
+            if parsed.is_some() { s.background = parsed }
+            parsed.is_some()
+        }
+        "window_fit" => put(mut s.window_fit, match value { "always" => .Some(.Always), "first" => .Some(.First), "never" => .Some(.Never), _ => .None })
+        "window_min_percent" => put(mut s.window_min_percent, number(value, 0, 100))
+        "window_max_percent" => put(mut s.window_max_percent, number(value, 10, 100))
+        "sort" => put(mut s.sort, sort(value))
+        "sort_descending" => put(mut s.sort_descending, flag(value))
+        "title" => put(mut s.title, match value { "name" => .Some(.Name), "name_position" => .Some(.NamePosition), "full" => .Some(.Full), "none" => .Some(.None), _ => .None })
+        // The title bar of a macOS window is always see-through.
+        "title_bar" => value == "default" || value == "hidden"
+        "always_on_top" => put(mut s.always_on_top, flag(value))
+        "recent" => put(mut s.recent, flag(value))
+        "single_instance" => put(mut s.single_instance, flag(value))
+        "animation" => put(mut s.animation, flag(value))
+        _ => return .Some(.UnknownKey)
+    }
+    if good { .None } else { .Some(.BadValue) }
+}
+
+priv fn put<T>(mut field: T, move value: Option<T>) -> bool {
+    let .Some(good) = move value else { return false }
+    field = good
+    true
+}
+
+priv fn flag(value: str) -> Option<bool> { match value { "true" => .Some(true), "false" => .Some(false), _ => .None } }
+
+/// A number in digits alone.
+pub fn number(value: str, least: u64, most: u64) -> Option<u64> {
+    if std.text.skip_bytes(value, 0, { byte => std.text.is_ascii_digit(byte) }) != value.len() { return .None }
+    let parsed = (try std.num.parse_u64(value)).ok()?
+    if parsed >= least && parsed <= most { .Some(parsed) } else { .None }
+}
+
+priv fn sort(value: str) -> Option<Sort> {
+    match value {
+        "system" => .Some(.System)
+        "random" => .Some(.Random)
+        "name" => .Some(.By(.Name))
+        "kind" => .Some(.By(.Kind))
+        "size" => .Some(.By(.Size))
+        "date_modified" => .Some(.By(.Modified))
+        "date_created" => .Some(.By(.Created))
+        _ => .None
+    }
+}
+
+/// Reads `#rrggbb`.
+priv fn color(value: str) -> Option<Color> {
+    if value.len() != 7 || !value.starts_with("#") { return .None }
+    let bytes = (try std.text.from_hex(value[1..].clone())).ok()?
+    .Some(Color { red: bytes[0], green: bytes[1], blue: bytes[2] })
+}
