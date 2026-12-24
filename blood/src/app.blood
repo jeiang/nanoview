@@ -1,0 +1,615 @@
+/// The viewer without its window: what it shows, and what each event does to that.
+///
+/// An event changes the state and leaves effects, which the window carries out afterwards: AppKit calls back in the middle
+/// of many messages, and the state must be in order by then. This file has the state, the events and what is loaded.
+/// `commands.blood` has what the user can do, and `scene.blood` what is drawn.
+namespace app
+
+/// What the state needs from outside.
+pub bundle World = { std.sys.Fs, std.sys.Clock, loader.Surfaces, desk.Desk }
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Empty
+    /// The picture is being decoded. The one before stays on screen.
+    Loading
+    Shown
+    Failed
+}
+
+/// The window as AppKit last described it, in points.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    width: f64
+    height: f64
+    /// Device pixels per point.
+    density: f64 = 2.0
+    /// The room for windows on its screen.
+    screen_width: f64 = 0.0
+    screen_height: f64 = 0.0
+    full_screen: bool = false
+}
+
+/// A picture that the window can decode again.
+@derive(Eq, Show)
+pub struct Origin {
+    /// Empty for the clipboard.
+    path: str
+    /// The page, or the frame of an animation.
+    page: u64 = 0
+}
+
+/// What the window does after an event.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Answered by `State.decoded`.
+    Decode { ticket: u64, origin: Origin, bounds: loader.Size, whole: bool, urgent: bool }
+    /// Answered by `State.film_opened`.
+    OpenFilm { ticket: u64, path: str }
+    /// Answered by `State.frame_arrived`.
+    DecodeFrame { ticket: u64, frame: u64, surface: u64 }
+    CloseFilm
+    Resize { width: f64, height: f64 }
+    FullScreen(bool)
+    AlwaysOnTop(bool)
+    /// Answered by `.Open`.
+    ChooseFiles
+    /// Answered by `.SaveTo`.
+    ChooseTarget { dir: str, name: str }
+    Save { origin: Origin, target: str }
+    CopyPicture(Origin)
+    CopyText(str)
+    /// Answered by `.Pasted`.
+    ReadClipboard
+    Reveal(str)
+    /// Asks for a new name, with the first `selected` bytes of the old one selected. Answered by `.Rename`.
+    AskName { name: str, selected: u64 }
+    StopAsking
+    OpenWindow(Vec<str>)
+}
+
+pub enum Event {
+    /// The user chose these files or folders.
+    Open(Vec<str>)
+    /// Finder has these files for the app.
+    Deliver(Vec<str>)
+    OpenRecent(u64)
+    ClearRecent
+    Press(actions.Shortcut)
+    Perform(actions.Action)
+    Resized(Window)
+    /// A turn of a mouse wheel, with the pointer at a point.
+    Wheel { up: bool, x: f64, y: f64 }
+    Pinch { factor: f64, x: f64, y: f64 }
+    Pan { x: f64, y: f64 }
+    DoubleClick
+    Pasted { files: Vec<str>, text: str, has_picture: bool }
+    /// A new name, or `.None` if the user thought better of it.
+    Rename(Option<str>)
+    SaveTo(str)
+    Say(str)
+    /// The time of `State.wake` has come.
+    Tick
+}
+
+/// What is on screen.
+pub linear struct Shown { key: loader.Key, picture: loader.Picture }
+
+/// A file that was moved to the Trash, and which one it was: another can have its place there later.
+pub struct Trashed { from: str, to: str, file: std.sys.FileId }
+
+pub linear struct State {
+    settings: settings.Settings
+    keys: keymap.Keymap
+    window: Window
+    status: Status
+    /// The file that is shown or loaded. Empty for a picture from the clipboard.
+    path: str
+    /// Its folder, empty if there is none.
+    dir: str
+    folder: folder.Folder
+    /// Where the file is in `folder`.
+    index: Option<u64>
+    /// When `dir` was changed before it was listed.
+    priv listed: Option<i64>
+    /// The folder is listed once the picture is on screen, which must not wait for it.
+    priv must_list: bool
+    /// The name of the file that the user opened.
+    priv kept: str
+    /// The names that the user opened together. Only they are listed then.
+    priv selection: Vec<str>
+    page: u64
+    priv version: u64
+    loader: loader.Loader
+    shown: Option<Shown>
+    /// Something changed that decides what is to be decoded.
+    priv restless: bool
+    /// More pixels of the shown picture cannot be had.
+    priv is_final: bool
+    /// Commands that came while the picture was not there yet.
+    waiting: Vec<actions.Action>
+    viewport: viewport.Viewport
+    /// Quarter turns to the right. The picture is turned first and mirrored then.
+    turns: u64
+    mirror: bool
+    flip: bool
+    priv window_fitted: bool
+    film: film.Film
+    speed: u64
+    priv tickets: u64
+    recent: recent.Recent
+    /// Where the recent list is kept, empty if it is not.
+    priv recent_dir: str
+    /// Goes on the recent list as soon as it shows a picture.
+    priv remembers: str
+    priv must_save_recent: bool
+    info_shown: bool
+    details_shown: bool
+    message: str
+    message_until: Option<u64>
+    slideshow: bool
+    priv slide_at: Option<u64>
+    random: u64
+    trash_pending: bool
+    trashed: Vec<Trashed>
+    renaming: bool
+    effects: Vec<Effect>
+}
+
+/// How long a message stays.
+priv const MESSAGE_NS: u64 = 4_000_000_000
+/// How many pictures after and before the shown one are decoded early.
+priv const AHEAD: u64 = 15
+priv const BEHIND: u64 = 5
+
+/// Reads the settings and the recent list from `config_dir`.
+pub fn State.new(config_dir: str) -> State needs { World } {
+    let options = settings.Settings {}
+    let keys = keymap.Keymap.new()
+    let problem = settings.load(config_dir, mut options, mut keys)
+    let s = State {
+        settings: options, keys, window: Window { width: 800.0, height: 600.0 }, status: .Empty, path: "", dir: "", folder: folder.Folder {}, index: .None, listed: .None, must_list: false
+        kept: "", selection: [], page: 0, version: 0, loader: loader.Loader.new(), shown: .None, restless: false, is_final: false, waiting: []
+        viewport: viewport.Viewport { width: 1.0, height: 1.0 }, turns: 0, mirror: false, flip: false, window_fitted: false, film: film.Film.new(), speed: 100, tickets: 0
+        recent: recent.Recent {}, recent_dir: "", remembers: "", must_save_recent: false, info_shown: false, details_shown: false, message: "", message_until: .None
+        slideshow: false, slide_at: .None, random: std.sys.Clock.wall().ns.to_u64() | 1, trash_pending: false, trashed: [], renaming: false, effects: []
+    }
+    if options.recent {
+        s.recent_dir = config_dir.clone()
+        s.recent = try { recent.load(config_dir)? } catch { e => {
+            s.notify("Could not read recent files: ${e.kind.message()}")
+            recent.Recent {}
+        } }
+    }
+    if problem is .Some(problem) { s.notify(problem.text()) }
+    s
+}
+
+pub fn State.close(move s: State) needs { World } {
+    let State { loader, shown, film, .. } = move s
+    loader.close()
+    if move shown is .Some(shown) { shown.free() }
+    film.close()
+}
+
+priv fn Shown.free(move s: Shown) needs { loader.Surfaces } {
+    let Shown { picture, .. } = move s
+    picture.free()
+}
+
+pub fn State.handle(mut s: State, move event: Event) needs { World } {
+    match move event {
+        .Open(files) => s.open(files)
+        .Deliver(files) => if s.status == .Empty || s.settings.single_instance { s.open(files) } else { s.effects.push(.OpenWindow(files)) }
+        .OpenRecent(i) => if s.recent.paths.get_cloned(i) is .Some(path) { s.open([path]) }
+        .ClearRecent => {
+            s.recent.paths.clear()
+            s.must_save_recent = true
+        }
+        .Press(key) => if s.keys.action(key) is .Some(action) { s.perform(action) }
+        .Perform(action) => s.perform(action)
+        .Resized(window) => s.resized(window)
+        .Wheel { up, x, y } => if s.shown.is_some() { s.viewport.zoom(x, y, if up { s.zoom_step() } else { 1.0 / s.zoom_step() }) }
+        .Pinch { factor, x, y } => if s.shown.is_some() && factor > 0.0 { s.viewport.zoom(x, y, factor) }
+        .Pan { x, y } => if s.shown.is_some() { s.viewport.pan(x, y) }
+        .DoubleClick => if s.shown.is_some() { s.viewport.toggle() }
+        .Pasted { files, text, has_picture } => s.pasted(files, text, has_picture)
+        .Rename(name) => s.renamed(name)
+        .SaveTo(target) => s.effects.push(.Save { origin: s.origin(), target })
+        .Say(text) => s.notify(text)
+        .Tick => s.tick()
+    }
+    s.settle()
+}
+
+/// A job of `.Decode` is done. There is no picture if the file could not be read.
+pub fn State.decoded(mut s: State, ticket: u64, move picture: Option<loader.Picture>) needs { World } {
+    s.loader.finish(ticket, move picture)
+    s.restless = true
+    s.settle()
+}
+
+/// An animation is open: three surfaces for its frames, with the first frame in the first one, and how long each frame stays.
+pub fn State.film_opened(mut s: State, ticket: u64, move surfaces: Vec<loader.Surface>, delays: Vec<u64>, loops: u64) needs { World } {
+    if s.film.ticket == ticket && surfaces.len_linear() == film.SURFACES && !delays.is_empty() {
+        s.film.start(move surfaces, delays, loops, std.sys.Clock.now(), s.speed)
+    } else { surfaces.drain_with { move surface => surface.free() } }
+    s.settle()
+}
+
+pub fn State.frame_arrived(mut s: State, ticket: u64) needs { World } {
+    if s.film.ticket == ticket { s.film.arrived() }
+    s.tick()
+    s.settle()
+}
+
+/// Shows `text` for a few seconds.
+pub fn State.notify(mut s: State, text: str) needs { std.sys.Clock } {
+    s.message = text.clone()
+    s.message_until = .Some(std.sys.Clock.now() + MESSAGE_NS)
+}
+
+priv fn State.resized(mut s: State, window: Window) {
+    s.window = window
+    s.viewport.resize(window.width, window.height, window.density)
+    s.restless = true
+}
+
+// Opening files.
+
+/// The path without links, or as it is if nothing is there.
+priv fn resolve(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+priv fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+pub fn name_of(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(stat) && stat.kind is .Dir }
+
+/// Shows the first of the files, or the first picture of a folder. Files from one folder limit the list to them.
+pub fn State.open(mut s: State, files: [str]) needs { World } {
+    if files.is_empty() { return }
+    let first = resolve(files[0])
+    let opens_dir = is_dir(first)
+    s.answer_trash()
+    s.dir = if opens_dir { first.clone() } else { parent_of(first) }
+    s.path = first.clone()
+    s.kept = if opens_dir { "" } else { name_of(first) }
+    s.selection = []
+    if !opens_dir && files.len() > 1 {
+        for file in files {
+            let real = resolve(file)
+            if parent_of(real) != s.dir {
+                s.selection = []
+                break
+            }
+            s.selection.push(name_of(real))
+        }
+    }
+    s.index = .None
+    s.must_list = true
+    if opens_dir {
+        s.list()
+        if s.folder.len() == 0 {
+            s.clear()
+            return s.notify("No pictures in this folder")
+        }
+        s.go(0)
+    } else { s.load() }
+    s.remembers = first
+}
+
+/// Back to the empty window.
+pub fn State.clear(mut s: State) {
+    s.status = .Empty
+    s.path = ""
+    s.index = .None
+    s.restless = true
+}
+
+/// Lists the folder and finds the file in it.
+priv fn State.list(mut s: State) needs { World } {
+    s.must_list = false
+    s.restless = true
+    // Read before the names: a change in between is noticed the next time.
+    s.listed = loader.changed_at(s.dir)
+    let order = match s.settings.sort {
+        .System => ds_store.detect(s.dir)
+        .Random => folder.Order {}
+        .By(key) => folder.Order { key, ascending: !s.settings.sort_descending }
+    }
+    s.folder = try { folder.list(s.dir, order, s.kept)? } catch { _ => {
+        s.notify("Could not read folder")
+        folder.Folder {}
+    } }
+    if s.settings.sort == .Random {
+        s.random = folder.next_random(s.random)
+        s.folder.shuffle(s.random)
+    }
+    if !s.selection.is_empty() {
+        let selection = s.selection.clone()
+        s.folder.entries.retain { entry => selection.contains(entry.name) }
+    }
+    s.loader.recheck()
+    s.index = if s.path.is_empty() { .None } else { s.folder.find(name_of(s.path)) }
+}
+
+/// Lists the folder again if it changed. Answers where the file was if it is gone.
+pub fn State.refresh(mut s: State) -> Option<u64> needs { World } {
+    if s.dir.is_empty() || !s.must_list && loader.changed_at(s.dir) == s.listed { return .None }
+    let before = s.index
+    s.list()
+    if s.index.is_none() { before } else { .None }
+}
+
+/// Reads the file and its folder again.
+pub fn State.reload(mut s: State) needs { World } {
+    if s.path.is_empty() { return }
+    s.must_list = true
+    let _ = s.refresh()
+    s.version += 1
+    s.load()
+}
+
+/// Shows a picture of the folder.
+pub fn State.go(mut s: State, index: u64) {
+    s.path = std.path.join(s.dir, s.folder.name(index))
+    s.index = .Some(index)
+    s.load()
+}
+
+/// From now on `path` is what is to be shown.
+pub fn State.load(mut s: State) {
+    s.status = .Loading
+    s.page = 0
+    s.is_final = false
+    s.slide_at = .None
+    s.waiting = []
+    s.remembers = ""
+    if s.renaming {
+        s.renaming = false
+        s.effects.push(.StopAsking)
+    }
+    s.restless = true
+}
+
+/// Shows another page of the file.
+pub fn State.turn_to(mut s: State, page: u64) {
+    s.load()
+    s.page = page
+}
+
+/// Shows the picture that is on the clipboard now. It has no file and no folder.
+pub fn State.show_clipboard(mut s: State) {
+    s.path = ""
+    s.dir = ""
+    s.folder = folder.Folder {}
+    s.selection = []
+    s.index = .None
+    s.must_list = false
+    s.version += 1
+    s.load()
+}
+
+// Loading.
+
+/// What the screen has room for, in device pixels. Pictures are reduced to this when they are decoded.
+pub fn State.bounds(s: State) -> loader.Size {
+    let w = s.window
+    let share = s.settings.window_max_percent.to_f64() / 100.0
+    let (width, height) = if w.full_screen || w.screen_width <= 0.0 { (w.width, w.height) } else { (w.screen_width * share, w.screen_height * share) }
+    loader.Size { width: (width * w.density).ceil().max(1.0).to_u64(), height: (height * w.density).ceil().max(1.0).to_u64() }
+}
+
+/// Whether `path` is on screen, whatever its page.
+priv fn State.shows_file(s: State) -> bool { s.shown is .Some(shown) && shown.key.path == s.path && shown.key.version == s.version }
+
+/// How many pixels the longest side has on screen.
+priv fn State.pixels_shown(s: State) -> u64 { (s.viewport.width.max(s.viewport.height) * s.viewport.scale * s.viewport.density).ceil().to_u64() }
+
+/// Whether what is to be shown is on screen, with however many pixels.
+priv fn State.shows_page(s: State) -> bool { s.shows_file() && s.shown is .Some(shown) && shown.key.page == s.page }
+
+/// What to decode for the screen, or `.None` if it has all it needs.
+priv fn State.missing(s: State) -> Option<loader.Key> {
+    if s.status == .Empty { return .None }
+    let key = loader.Key { path: s.path.clone(), page: s.page, version: s.version }
+    if s.shows_page() && s.shown is .Some(shown) {
+        if s.is_final || s.film.is_open() || shown.key.whole { return .None }
+        let reduced = shown.picture.about.full.within(s.bounds()).longest()
+        let needed = s.pixels_shown()
+        if shown.picture.suits(needed) { return .None }
+        key.whole = needed > reduced + 2
+    }
+    .Some(key)
+}
+
+/// The pictures around the shown one, those that a step reaches first at the front.
+priv fn State.neighbors(s: State) -> Vec<loader.Key> {
+    let keys: Vec<loader.Key> = []
+    let .Some(index) = s.index else { return keys }
+    let count = s.folder.len()
+    let places: Vec<u64> = [index]
+    for distance in 1..=AHEAD {
+        places.push((index + distance) % count)
+        if distance <= BEHIND { places.push((index + count - distance % count) % count) }
+    }
+    for i in 1..places.len() {
+        // In a small folder the ends meet.
+        if places.find_index({ place => place == places[i] }) == .Some(i) { keys.push(loader.Key { path: std.path.join(s.dir, s.folder.name(places[i])), version: s.version }) }
+    }
+    keys
+}
+
+/// Puts on screen what is there, and asks for what is missing. Every event ends with this.
+priv fn State.settle(mut s: State) needs { World } {
+    if !s.restless && s.status != .Loading && (s.status == .Failed || s.missing().is_none()) { return s.go_on() }
+    s.restless = false
+    let left = Vec.new_linear<Shown>()
+    if s.status == .Empty {
+        s.end_film()
+        if std.mem.replace(mut s.shown, .None) is .Some(shown) { left.push_linear(shown) }
+    }
+    loop {
+        if s.status != .Shown && s.shows_page() { s.arrive() }
+        let missing = s.missing()
+        let wants: Vec<loader.Key> = if missing is .Some(key) { [key.clone()] } else { [] }
+        let urgent = wants.len()
+        if s.status != .Empty { wants.append_move(s.neighbors()) }
+        s.loader.want(wants, urgent, s.bounds())
+        // What left the screen can be next to the new picture, or be wanted again.
+        while left.try_pop() is .Some(shown) {
+            let Shown { key, picture } = move shown
+            s.loader.give(key, picture)
+        }
+        let .Some(key) = missing else { break }
+        if s.loader.take(key) is .Some(picture) {
+            if s.show(key, picture) is .Some(shown) { left.push_linear(shown) }
+        } else {
+            if !s.loader.has_failed(key) || s.status == .Failed { break }
+            if s.fail(key) is .Some(shown) { left.push_linear(shown) }
+        }
+    }
+    left.drain_with { move shown => shown.free() }
+    s.go_on()
+}
+
+/// Has the window decode what is to be decoded next.
+priv fn State.go_on(mut s: State) needs { std.sys.Clock } {
+    while s.loader.next() is .Some(job) {
+        s.effects.push(.Decode { ticket: job.ticket, origin: Origin { path: job.key.path, page: job.key.page }, bounds: job.bounds, whole: job.key.whole, urgent: job.urgent })
+    }
+    if s.film.next() is .Some((frame, surface)) { s.effects.push(.DecodeFrame { ticket: s.film.ticket, frame, surface }) }
+    let slides = s.slideshow && !s.trash_pending && !s.renaming && (s.status == .Shown || s.status == .Failed)
+    if !slides { s.slide_at = .None } else if s.slide_at.is_none() { s.slide_at = .Some(std.sys.Clock.now() + s.settings.slideshow_seconds * 1_000_000_000) }
+}
+
+/// Puts a picture on screen, and answers what was there.
+priv fn State.show(mut s: State, key: loader.Key, move picture: loader.Picture) -> Option<Shown> needs { World } {
+    let is_same_file = s.shows_file()
+    let is_same = s.shows_page()
+    let about = picture.about.clone()
+    let left = std.mem.replace(mut s.shown, .Some(Shown { key: key.clone(), picture }))
+    // The same picture with more pixels changes nothing else.
+    if is_same { return left }
+    if !is_same_file {
+        s.end_film()
+        s.turns = 0
+        s.mirror = false
+        s.flip = false
+        if about.frames > 1 && s.settings.animation { s.start_film(about) }
+    }
+    let previous = s.viewport
+    let carries = s.settings.zoom_lock && !(left is .None)
+    s.reset_viewport(!carries)
+    if carries { s.viewport.carry(previous) }
+    if about.pages > 1 { s.notify("Page ${key.page + 1} of ${about.pages}") }
+    left
+}
+
+/// What the user asked for is on screen.
+priv fn State.arrive(mut s: State) needs { World } {
+    s.status = .Shown
+    if !s.remembers.is_empty() && s.settings.recent {
+        s.recent.add(s.remembers)
+        s.must_save_recent = true
+    }
+    s.remembers = ""
+    for action in std.mem.take(mut s.waiting) { s.perform(action) }
+}
+
+/// The picture cannot be shown. Answers what leaves the screen for that.
+priv fn State.fail(mut s: State, key: loader.Key) -> Option<Shown> needs { World } {
+    if s.shows_page() {
+        s.is_final = true
+        s.notify("Cannot show full resolution")
+        return .None
+    }
+    s.waiting = []
+    if s.shows_file() && s.shown is .Some(shown) {
+        // Another page of it can be shown, and still is.
+        s.page = shown.key.page
+        s.notify("Cannot show page ${key.page + 1}")
+        return .None
+    }
+    s.status = .Failed
+    s.end_film()
+    if key.path.is_empty() { s.notify("Cannot show the clipboard picture") }
+    std.mem.replace(mut s.shown, .None)
+}
+
+priv fn State.start_film(mut s: State, about: loader.About) needs { World } {
+    if about.full.width * about.full.height > film.PIXELS_MAX { return s.notify("Too large to animate: showing the first frame") }
+    s.tickets += 1
+    s.film.reset(s.tickets)
+    s.effects.push(.OpenFilm { ticket: s.tickets, path: s.path.clone() })
+}
+
+priv fn State.end_film(mut s: State) needs { World } {
+    if s.film.ticket == 0 { return }
+    s.film.reset(0)
+    s.effects.push(.CloseFilm)
+}
+
+/// Fits the picture again, for a new picture or a new turn, and with `resizes` the window to it.
+pub fn State.reset_viewport(mut s: State, resizes: bool) {
+    let .Some(shown) = s.shown else { return }
+    let full = shown.picture.about.full
+    let (width, height) = if s.turns % 2 == 1 { (full.height, full.width) } else { (full.width, full.height) }
+    s.viewport = viewport.Viewport { width: width.to_f64(), height: height.to_f64(), fit: s.settings.fit_mode, upscale: s.settings.fit_upscale }
+    if resizes && window_size(s.settings, s.window, s.window_fitted, s.viewport) is .Some((window_width, window_height)) {
+        s.window_fitted = true
+        if window_width != s.window.width || window_height != s.window.height {
+            s.window.width = window_width
+            s.window.height = window_height
+            s.effects.push(.Resize { width: window_width, height: window_height })
+        }
+    }
+    s.viewport.resize(s.window.width, s.window.height, s.window.density)
+}
+
+priv const WINDOW_WIDTH_MIN: f64 = 320.0
+priv const WINDOW_HEIGHT_MIN: f64 = 240.0
+
+/// The size of a window for the picture, within what the settings allow. `.None` leaves it as it is.
+priv fn window_size(options: settings.Settings, w: Window, fitted_before: bool, picture: viewport.Viewport) -> Option<(f64, f64)> {
+    if w.full_screen || w.screen_width <= 0.0 || w.screen_height <= 0.0 || options.window_fit == .Never || options.window_fit == .First && fitted_before { return .None }
+    let most = options.window_max_percent.to_f64() / 100.0
+    let least = options.window_min_percent.to_f64() / 100.0
+    let width = picture.width / w.density
+    let height = picture.height / w.density
+    let scale = (w.screen_width * most / width).min(w.screen_height * most / height).min(1.0)
+    .Some(((width * scale).max(w.screen_width * least).max(WINDOW_WIDTH_MIN), (height * scale).max(w.screen_height * least).max(WINDOW_HEIGHT_MIN)))
+}
+
+// Time.
+
+/// Does what is due.
+priv fn State.tick(mut s: State) needs { World } {
+    let now = std.sys.Clock.now()
+    if s.must_list && s.is_idle() { s.list() }
+    if s.must_save_recent && s.is_idle() {
+        s.must_save_recent = false
+        if !s.recent_dir.is_empty() { try { s.recent.save(s.recent_dir)? } catch { e => s.notify("Could not save recent files: ${e.kind.message()}") } }
+    }
+    if s.message_until is .Some(until) && now >= until && !s.trash_pending {
+        s.message = ""
+        s.message_until = .None
+    }
+    let _ = s.film.tick(now, s.speed)
+    if s.slide_at is .Some(at) && now >= at { s.step(!s.settings.slideshow_reverse) }
+}
+
+/// Whether nobody waits for a picture.
+priv fn State.is_idle(s: State) -> bool { s.status == .Shown || s.status == .Failed }
+
+/// When the next `.Tick` is due, on the monotonic clock.
+pub fn State.wake(s: State) -> Option<u64> {
+    if (s.must_list || s.must_save_recent) && s.is_idle() { return .Some(0) }
+    let times: [Option<u64>; 3] = [if s.trash_pending { Option.None } else { s.message_until }, s.slide_at, s.film.wake()]
+    let first: Option<u64> = .None
+    for at in times {
+        if at is .Some(time) && (first.is_none() || first is .Some(best) && time < best) { first = at }
+    }
+    first
+}

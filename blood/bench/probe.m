@@ -1,0 +1,251 @@
+// Loaded into nanoview with DYLD_INSERT_LIBRARIES, whichever build it is: hides its window, keeps it
+// from taking the focus, plays a script of keys, and records frames, memory, CPU and GPU time.
+//
+//   clang -fobjc-arc -dynamiclib -framework AppKit -framework QuartzCore -framework IOKit probe.m -o probe.dylib
+//
+// PROBE_OUT names the file for one JSON object per line. PROBE_SCRIPT holds steps separated by ';':
+//   settle:MS       wait until no frame came for MS milliseconds (at most 20 s)
+//   wait:MS         sleep
+//   key:CODE:N:MS   press virtual key CODE N times, MS apart after each one's frame
+//   scroll:N:MS     N precise scroll events, MS apart
+//   pinch:N:MS      N magnify events, MS apart
+//   mark:NAME       record memory, CPU and GPU time
+//   quit
+// PROBE_FRAMES is "metal" or "layer": which kind of frame the app shows its picture with.
+#import <AppKit/AppKit.h>
+#import <IOKit/IOKitLib.h>
+#import <QuartzCore/QuartzCore.h>
+#import <libproc.h>
+#import <mach/mach.h>
+#import <mach/mach_time.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+#import <sys/resource.h>
+
+static FILE *out;
+static double started;                // the process's start, seconds since 1970
+static _Atomic double frame_last;     // when the newest frame was handed over
+static _Atomic unsigned long frames;
+static atomic_bool contents_changed;  // a Core Animation layer took a new picture or place
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void frame(const char *kind) {
+    const char *only = getenv("PROBE_FRAMES");
+    if (only && strcmp(only, kind)) return;
+    double t = now();
+    atomic_store(&frame_last, t);
+    unsigned long n = atomic_fetch_add(&frames, 1);
+    if (n < 6) fprintf(out, "{\"event\":\"frame\",\"kind\":\"%s\",\"n\":%lu,\"ms\":%.2f}\n", kind, n, (t - started) * 1e3);
+}
+
+static void swizzle(Class c, SEL sel, id (^make)(IMP)) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    IMP old = method_getImplementation(m);
+    IMP new = imp_implementationWithBlock(make(old));
+    if (!class_addMethod(c, sel, new, method_getTypeEncoding(m))) method_setImplementation(m, new);
+}
+
+static void hide(NSWindow *w) {
+    if (w.level >= NSPopUpMenuWindowLevel) return;
+    w.alphaValue = 0;
+    w.ignoresMouseEvents = YES;
+}
+
+/// Milliseconds of GPU time that the driver has charged to this process.
+static double gpu_ms(void) {
+    double total = 0;
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it)) return -1;
+    NSString *me = [NSString stringWithFormat:@"pid %d,", getpid()];
+    for (io_object_t acc; (acc = IOIteratorNext(it)); IOObjectRelease(acc)) {
+        io_iterator_t kids;
+        if (IORegistryEntryGetChildIterator(acc, kIOServicePlane, &kids)) continue;
+        for (io_object_t kid; (kid = IOIteratorNext(kids)); IOObjectRelease(kid)) {
+            CFMutableDictionaryRef raw = NULL;
+            if (IORegistryEntryCreateCFProperties(kid, &raw, NULL, 0) || !raw) continue;
+            NSDictionary *props = CFBridgingRelease(raw);
+            if (![props[@"IOUserClientCreator"] hasPrefix:me]) continue;
+            for (NSDictionary *use in props[@"AppUsage"]) total += [use[@"accumulatedGPUTime"] doubleValue] / 1e6;
+        }
+        IOObjectRelease(kids);
+    }
+    IOObjectRelease(it);
+    return total;
+}
+
+static void mark(const char *name) {
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
+    struct rusage_info_v6 r;
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r);
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    double tick = (double)tb.numer / tb.denom / 1e6;
+    fprintf(out,
+            "{\"event\":\"mark\",\"name\":\"%s\",\"ms\":%.2f,\"footprint_mb\":%.1f,\"peak_mb\":%.1f,\"volatile_mb\":%.1f,"
+            "\"cpu_ms\":%.2f,\"instructions_m\":%.1f,\"energy_mj\":%.2f,\"gpu_ms\":%.2f,\"wakeups\":%llu,\"frames\":%lu}\n",
+            name, (now() - started) * 1e3, vm.phys_footprint / 1e6, r.ri_lifetime_max_phys_footprint / 1e6,
+            (vm.purgeable_volatile_resident + vm.purgeable_volatile_pmap) / 1e6, (r.ri_user_time + r.ri_system_time) * tick,
+            r.ri_instructions / 1e6, r.ri_energy_nj / 1e6, gpu_ms(), r.ri_pkg_idle_wkups + r.ri_interrupt_wkups,
+            atomic_load(&frames));
+    fflush(out);
+}
+
+static NSWindow *target(void) {
+    for (NSWindow *w in NSApp.windows)
+        if (w.isVisible && w.contentView.bounds.size.width >= 300) return w;
+    return nil;
+}
+
+static NSString *characters(int code) {
+    unichar c = 0;
+    switch (code) {
+        case 123: c = NSLeftArrowFunctionKey; break;
+        case 124: c = NSRightArrowFunctionKey; break;
+        case 115: c = NSHomeFunctionKey; break;
+        case 119: c = NSEndFunctionKey; break;
+        case 24: c = '='; break;
+        case 29: c = '0'; break;
+        case 18: c = '1'; break;
+        case 15: c = 'r'; break;
+        case 34: c = 'i'; break;
+        case 40: c = 'k'; break;
+    }
+    return [NSString stringWithCharacters:&c length:1];
+}
+
+static void press(int code) {
+    NSWindow *w = target();
+    NSString *s = characters(code);
+    NSEventModifierFlags flags = code >= 115 ? NSEventModifierFlagFunction | NSEventModifierFlagNumericPad : 0;
+    for (NSNumber *type in @[ @(NSEventTypeKeyDown), @(NSEventTypeKeyUp) ]) {
+        NSEvent *e = [NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint modifierFlags:flags
+                                     timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                                    characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
+        // What NSApplication does for the key window, which an app without the focus has none of.
+        if (type.unsignedIntegerValue == NSEventTypeKeyDown && [w performKeyEquivalent:e]) continue;
+        [w sendEvent:e];
+    }
+}
+
+static void gesture(bool pinch, int i) {
+    NSWindow *w = target();
+    NSPoint at = NSMakePoint(w.contentView.bounds.size.width / 2, w.contentView.bounds.size.height / 2);
+    CGEventRef cg;
+    if (pinch) {
+        cg = CGEventCreate(NULL);
+        CGEventSetType(cg, 29);               // kCGEventGesture
+        CGEventSetIntegerValueField(cg, 110, 8);  // the gesture's kind: zoom
+        CGEventSetDoubleValueField(cg, 113, i % 40 < 20 ? 0.04 : -0.04);
+        CGEventSetIntegerValueField(cg, 132, 2);  // its phase: changed
+    } else {
+        int d = i % 40 < 20 ? 12 : -12;
+        cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, d, d);
+        CGEventSetIntegerValueField(cg, kCGScrollWheelEventIsContinuous, 1);
+    }
+    CGPoint global = NSPointToCGPoint([w convertPointToScreen:at]);
+    global.y = NSMaxY(NSScreen.screens[0].frame) - global.y;
+    CGEventSetLocation(cg, global);
+    CGEventSetIntegerValueField(cg, 51, w.windowNumber);  // the window under the pointer
+    NSEvent *e = [NSEvent eventWithCGEvent:cg];
+    if (pinch) [w.contentView.window.firstResponder magnifyWithEvent:e];
+    else [[w.contentView hitTest:at] ?: w.contentView scrollWheel:e];
+    CFRelease(cg);
+}
+
+static void play(NSArray<NSString *> *steps) {
+    for (NSString *step in steps) {
+        NSArray<NSString *> *p = [step componentsSeparatedByString:@":"];
+        NSString *verb = p[0];
+        int a = p.count > 1 ? p[1].intValue : 0, b = p.count > 2 ? p[2].intValue : 1, c = p.count > 3 ? p[3].intValue : 0;
+        if ([verb isEqual:@"settle"]) {
+            double from = now();
+            while (now() - from < 20 && (atomic_load(&frames) == 0 || now() - atomic_load(&frame_last) < a / 1e3)) usleep(2000);
+            fprintf(out, "{\"event\":\"settled\",\"ms\":%.2f,\"frames\":%lu}\n", (atomic_load(&frame_last) - started) * 1e3, atomic_load(&frames));
+        } else if ([verb isEqual:@"wait"]) {
+            usleep(a * 1000);
+        } else if ([verb isEqual:@"mark"]) {
+            mark(p[1].UTF8String);
+        } else if ([verb isEqual:@"key"]) {
+            for (int i = 0; i < b; i++) {
+                __block double sent;
+                unsigned long before = atomic_load(&frames);
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    sent = now();
+                    press(a);
+                });
+                while (atomic_load(&frames) == before && now() - sent < 3) usleep(100);
+                fprintf(out, "{\"event\":\"key\",\"code\":%d,\"latency_ms\":%.2f}\n", a, (atomic_load(&frame_last) - sent) * 1e3);
+                usleep(c * 1000);
+            }
+        } else if ([verb isEqual:@"scroll"] || [verb isEqual:@"pinch"]) {
+            for (int i = 0; i < a; i++) {
+                dispatch_async(dispatch_get_main_queue(), ^{ gesture([verb isEqual:@"pinch"], i); });
+                usleep(b * 1000);
+            }
+        } else if ([verb isEqual:@"quit"]) {
+            fflush(out);
+            _exit(0);
+        }
+    }
+}
+
+__attribute__((constructor)) static void probe(void) {
+    const char *path = getenv("PROBE_OUT");
+    if (!path) return;
+    out = fopen(path, "w");
+    struct proc_bsdinfo info;
+    proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, sizeof info);
+    started = info.pbi_start_tvsec + info.pbi_start_tvusec / 1e6;
+    fprintf(out, "{\"event\":\"loaded\",\"ms\":%.2f}\n", (now() - started) * 1e3);
+    unsetenv("DYLD_INSERT_LIBRARIES");
+
+    for (NSString *name in @[ @"makeKeyAndOrderFront:", @"orderFront:", @"orderBack:" ]) {
+        SEL sel = NSSelectorFromString(name);
+        swizzle(NSWindow.class, sel, ^id(IMP old) {
+            return ^(NSWindow *w, id sender) {
+                hide(w);
+                fprintf(out, "{\"event\":\"window\",\"ms\":%.2f}\n", (now() - started) * 1e3);
+                ((void (*)(id, SEL, id))old)(w, sel, sender);
+            };
+        });
+    }
+    swizzle(NSApplication.class, @selector(activateIgnoringOtherApps:), ^id(IMP old) { return ^(id app, BOOL flag) {}; });
+    swizzle(NSApplication.class, @selector(activate), ^id(IMP old) { return ^(id app) {}; });
+    swizzle(NSApplication.class, @selector(setActivationPolicy:), ^id(IMP old) {
+        return ^BOOL(id app, NSInteger policy) {
+            return ((BOOL(*)(id, SEL, NSInteger))old)(app, @selector(setActivationPolicy:), NSApplicationActivationPolicyAccessory);
+        };
+    });
+    // A Metal app hands over a frame when its drawable is presented.
+    for (NSString *name in @[ @"present", @"presentAtTime:", @"presentAfterMinimumDuration:" ]) {
+        SEL sel = NSSelectorFromString(name);
+        swizzle(NSClassFromString(@"CAMetalDrawable"), sel, ^id(IMP old) {
+            return ^(id d, double t) {
+                frame("metal");
+                ((void (*)(id, SEL, double))old)(d, sel, t);
+            };
+        });
+    }
+    // A Core Animation app does when the run loop commits a transaction that changed a picture.
+    swizzle(CALayer.class, @selector(setContents:), ^id(IMP old) {
+        return ^(CALayer *l, id contents) {
+            if (contents && l.bounds.size.width >= 100 && ![l isKindOfClass:CAMetalLayer.class]) atomic_store(&contents_changed, true);
+            ((void (*)(id, SEL, id))old)(l, @selector(setContents:), contents);
+        };
+    });
+    CFRunLoopObserverRef after_commit = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting | kCFRunLoopExit, true, 2000001,
+        ^(CFRunLoopObserverRef o, CFRunLoopActivity activity) { if (atomic_exchange(&contents_changed, false)) frame("layer"); });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), after_commit, kCFRunLoopCommonModes);
+
+    const char *script = getenv("PROBE_SCRIPT");
+    NSArray *steps = [@(script ?: "settle:500;mark:end;quit") componentsSeparatedByString:@";"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ play(steps); });
+}

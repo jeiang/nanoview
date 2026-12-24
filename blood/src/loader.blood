@@ -1,0 +1,254 @@
+/// The decoded pictures that are not on screen: those around the shown one, so that a step shows the next at once.
+///
+/// The loader is told what is wanted, the most urgent first. It keeps that, names what to decode next, and frees the rest.
+/// It decodes nothing itself, and only one thread uses it.
+namespace loader
+
+/// Memory with pixels that the window server draws from. It is linear: the compiler refuses code that loses one or
+/// frees it twice.
+pub linear struct Surface { raw: u64 }
+
+pub service Surfaces {
+    /// Lets the system take the pixels when it runs short of memory.
+    fn lend(raw: u64);
+    /// Takes that back. Answers whether the pixels are still there.
+    fn claim(raw: u64) -> bool;
+    fn free(raw: u64);
+}
+
+pub fn Surface.new(raw: u64) -> Surface { Surface { raw } }
+
+pub fn Surface.raw(s: Surface) -> u64 { s.raw }
+
+pub fn Surface.free(move s: Surface) needs { Surfaces } {
+    let Surface { raw } = move s
+    Surfaces.free(raw)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size { width: u64, height: u64 }
+
+pub fn Size.longest(s: Size) -> u64 { std.num.max(s.width, s.height) }
+
+/// The size of a picture that is reduced to fit `bounds`.
+pub fn Size.within(s: Size, bounds: Size) -> Size {
+    if s.width <= bounds.width && s.height <= bounds.height { return s }
+    // The side that has to shrink more decides.
+    if s.width * bounds.height >= s.height * bounds.width {
+        Size { width: bounds.width, height: std.num.max(1, s.height * bounds.width / s.width) }
+    } else {
+        Size { width: std.num.max(1, s.width * bounds.height / s.height), height: bounds.height }
+    }
+}
+
+/// What is known of a picture once it is decoded.
+pub struct About {
+    /// How large the surface is.
+    size: Size
+    /// How large the picture in the file is, upright.
+    full: Size
+    pages: u64 = 1
+    /// How many frames an animation has. Others have one.
+    frames: u64 = 1
+    format: str = ""
+    /// The length of the file, and when it was changed, in nanoseconds.
+    bytes: u64 = 0
+    changed: i64 = 0
+    /// What the camera noted, one line for each thing.
+    details: str = ""
+}
+
+pub linear struct Picture { surface: Surface, about: About }
+
+pub fn Picture.new(raw: u64, move about: About) -> Picture { Picture { surface: Surface.new(raw), about } }
+
+pub fn Picture.raw(p: Picture) -> u64 { p.surface.raw() }
+
+pub fn Picture.free(move p: Picture) needs { Surfaces } {
+    let Picture { surface, .. } = move p
+    surface.free()
+}
+
+/// Whether nothing is gained by decoding again to have `side` pixels on the longest side.
+pub fn Picture.suits(p: Picture, side: u64) -> bool { p.about.size == p.about.full || p.about.size.longest() + 2 >= side }
+
+/// What to decode.
+@derive(Eq, Show)
+pub struct Key {
+    /// Empty for a picture from the clipboard.
+    path: str
+    page: u64 = 0
+    /// At full size, not reduced to what the screen has room for.
+    whole: bool = false
+    /// Counts how often the user asked to read files again.
+    version: u64 = 0
+}
+
+pub struct Job { ticket: u64, key: Key, bounds: Size, urgent: bool }
+
+priv linear enum Content { Loading, Failed, Ready(Picture) }
+
+priv linear struct Slot { key: Key, ticket: u64, content: Content }
+
+priv fn Slot.free(move s: Slot) needs { Surfaces } {
+    let Slot { content, .. } = move s
+    match move content {
+        .Ready(picture) => picture.free()
+        .Loading | .Failed => {}
+    }
+}
+
+pub linear struct Loader {
+    priv slots: Vec<Slot>
+    priv wants: Vec<Key>
+    /// How many of the first `wants` the screen waits for.
+    priv urgent: u64
+    priv bounds: Size
+    /// The tickets of the jobs that run: at most one that is urgent and one that is not.
+    priv now: Option<u64>
+    priv ahead: Option<u64>
+    priv tickets: u64
+}
+
+/// How much memory the pictures around the shown one may take.
+pub const BYTES_MAX: u64 = 512 * 1024 * 1024
+
+pub fn Loader.new() -> Loader {
+    Loader { slots: Vec.new_linear<Slot>(), wants: [], urgent: 0, bounds: Size { width: 1, height: 1 }, now: .None, ahead: .None, tickets: 0 }
+}
+
+pub fn Loader.close(move l: Loader) needs { Surfaces } {
+    let Loader { slots, .. } = move l
+    slots.drain_with { move slot => slot.free() }
+}
+
+/// Says what is wanted from now on, and what room the screen has for it. The first `urgent` are for the screen, and the
+/// others are to be there when they are needed.
+pub fn Loader.want(mut l: Loader, move wants: Vec<Key>, urgent: u64, bounds: Size) needs { Surfaces } {
+    l.wants = wants
+    l.urgent = urgent
+    l.bounds = bounds
+    let i: u64 = 0
+    while i < l.slots.len() {
+        // What is being decoded is judged when it is done.
+        let keep = match l.slots[i].content {
+            .Loading => true
+            .Failed => l.wants.contains(l.slots[i].key)
+            .Ready(picture) => l.wants.contains(l.slots[i].key) && l.suits(l.slots[i].key, picture)
+        }
+        if keep { i += 1 } else if l.slots.try_remove(i) is .Some(slot) { slot.free() }
+    }
+}
+
+priv fn Loader.suits(l: Loader, key: Key, picture: Picture) -> bool { key.whole || picture.suits(picture.about.full.within(l.bounds).longest()) }
+
+priv fn Loader.find(l: Loader, key: Key) -> Option<u64> {
+    for i in 0..l.slots.len() { if l.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The next thing to decode, if there is one and nothing like it runs. The caller answers with `finish`.
+pub fn Loader.next(mut l: Loader) -> Option<Job> {
+    let waiting = false
+    for i in 0..std.num.min(l.urgent, l.wants.len()) {
+        let .Some(slot) = l.find(l.wants[i]) else { return if l.now.is_none() { .Some(l.start(i, true)) } else { .None } }
+        if l.slots[slot].content is .Loading { waiting = true }
+    }
+    if waiting || l.ahead.is_some() || l.bytes() + l.bounds.width * l.bounds.height * 4 > BYTES_MAX { return .None }
+    for i in l.urgent..l.wants.len() { if l.find(l.wants[i]).is_none() { return .Some(l.start(i, false)) } }
+    .None
+}
+
+priv fn Loader.start(mut l: Loader, want: u64, urgent: bool) -> Job {
+    l.tickets += 1
+    let key = l.wants[want].clone()
+    l.slots.push_linear(Slot { key: key.clone(), ticket: l.tickets, content: .Loading })
+    if urgent { l.now = .Some(l.tickets) } else { l.ahead = .Some(l.tickets) }
+    Job { ticket: l.tickets, key, bounds: l.bounds, urgent }
+}
+
+/// How much memory the pictures take.
+pub fn Loader.bytes(l: Loader) -> u64 {
+    let sum: u64 = 0
+    for slot in l.slots { if slot.content is .Ready(picture) { sum += picture.about.size.width * picture.about.size.height * 4 } }
+    sum
+}
+
+/// Takes what a job gave: a picture, or `.None` if the file has none.
+pub fn Loader.finish(mut l: Loader, ticket: u64, move decoded: Option<Picture>) needs { Surfaces } {
+    if l.now == .Some(ticket) { l.now = .None }
+    if l.ahead == .Some(ticket) { l.ahead = .None }
+    let index: Option<u64> = .None
+    for i in 0..l.slots.len() { if l.slots[i].ticket == ticket { index = .Some(i) } }
+    let .Some(i) = index else {
+        if move decoded is .Some(picture) { picture.free() }
+        return
+    }
+    let wanted = l.wants.contains(l.slots[i].key)
+    match move decoded {
+        .Some(picture) => {
+            // The room on the screen can have changed while it was decoded.
+            if wanted && l.suits(l.slots[i].key, picture) {
+                Surfaces.lend(picture.surface.raw)
+                l.set(i, .Ready(picture))
+                return
+            }
+            picture.free()
+            wanted = false
+        }
+        .None => {}
+    }
+    if wanted { l.set(i, .Failed) } else if l.slots.try_remove(i) is .Some(slot) { slot.free() }
+}
+
+priv fn Loader.set(mut l: Loader, slot: u64, move content: Content) needs { Surfaces } {
+    match std.mem.replace(mut l.slots[slot].content, move content) {
+        .Ready(picture) => picture.free()
+        .Loading | .Failed => {}
+    }
+}
+
+/// Hands out a picture that is there, to be shown.
+pub fn Loader.take(mut l: Loader, key: Key) -> Option<Picture> needs { Surfaces } {
+    let i = l.find(key)?
+    if !(l.slots[i].content is .Ready(_)) { return .None }
+    let .Some(slot) = l.slots.try_remove(i) else { return .None }
+    let Slot { content, .. } = move slot
+    match move content {
+        .Ready(picture) => {
+            if Surfaces.claim(picture.surface.raw) { return .Some(picture) }
+            picture.free()
+            .None
+        }
+        .Loading | .Failed => .None
+    }
+}
+
+/// Takes back a picture that was shown. It stays if it is wanted.
+pub fn Loader.give(mut l: Loader, key: Key, move picture: Picture) needs { Surfaces } {
+    if l.wants.contains(key) && l.find(key).is_none() && l.suits(key, picture) {
+        Surfaces.lend(picture.surface.raw)
+        l.slots.push_linear(Slot { key: key.clone(), ticket: 0, content: .Ready(picture) })
+    } else { picture.free() }
+}
+
+pub fn Loader.has_failed(l: Loader, key: Key) -> bool { l.find(key) is .Some(i) && l.slots[i].content is .Failed }
+
+/// Drops the pictures whose files have changed or are gone, and forgets which files have none.
+pub fn Loader.recheck(mut l: Loader) needs { Surfaces, std.sys.Fs } {
+    let i: u64 = 0
+    while i < l.slots.len() {
+        let keep = match l.slots[i].content {
+            .Loading => true
+            .Failed => false
+            .Ready(picture) => changed_at(l.slots[i].key.path) == .Some(picture.about.changed)
+        }
+        if keep { i += 1 } else if l.slots.try_remove(i) is .Some(slot) { slot.free() }
+    }
+}
+
+/// When the file was changed, in nanoseconds. Follows a link.
+pub fn changed_at(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    .Some(stat.modified.ns)
+}

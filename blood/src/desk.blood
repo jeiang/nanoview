@@ -1,0 +1,23 @@
+/// What the app asks of macOS and gets an answer to at once. A test answers itself.
+namespace desk
+
+@derive(Copy, Eq, Show)
+pub enum NotMoved {
+    /// Something has the new name already.
+    Exists
+    /// The file or the new folder is not there.
+    Missing
+    Refused
+}
+
+/// In nanoseconds, or 0 if they are not known.
+@derive(Copy, Eq, Show)
+pub struct Dates { created: i64 = 0, added: i64 = 0 }
+
+pub service Desk {
+    /// Moves a file to the Trash. Answers where it is now.
+    fn trash(path: str) -> str fails { NotMoved };
+    /// Renames a file, but never replaces another one.
+    fn move_new(from: str, to: str) fails { NotMoved };
+    fn dates(path: str) -> Dates;
+}

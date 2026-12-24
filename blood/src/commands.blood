@@ -1,0 +1,328 @@
+/// What the user can do.
+namespace app
+
+pub fn State.perform(mut s: State, action: actions.Action) needs { World } {
+    // Until the new picture is there, what is meant for it waits. Otherwise it would change the old one.
+    let .Some(info) = actions.ALL.find_index({ info => info.action == action }) else { return }
+    if s.status == .Loading && (actions.ALL[info].needs == .Picture || action == .NextPage || action == .PreviousPage) { return s.waiting.push(action) }
+    let was_asked = s.trash_pending
+    s.answer_trash()
+    let is_shown = s.status == .Shown
+    let x = s.window.width / 2.0
+    let y = s.window.height / 2.0
+    match action {
+        .Open => s.effects.push(.ChooseFiles)
+        .Next => s.step(true)
+        .Previous => s.step(false)
+        .First => s.go_to_end(false)
+        .Last => s.go_to_end(true)
+        .Random => s.go_anywhere()
+        .Reload => s.reload()
+        .Slideshow => {
+            s.slideshow = !s.slideshow
+            s.slide_at = .None
+            s.notify(if s.slideshow { "Slideshow started" } else { "Slideshow stopped" })
+        }
+        .ZoomIn => if is_shown { s.viewport.zoom(x, y, s.zoom_step()) }
+        .ZoomOut => if is_shown { s.viewport.zoom(x, y, 1.0 / s.zoom_step()) }
+        .Fit => if is_shown { s.viewport.to_fit() }
+        .Actual => if is_shown { s.viewport.to_actual() }
+        .FitMode => {
+            let (fit, name): (viewport.Fit, str) = match s.settings.fit_mode {
+                .Whole => (.Width, "width")
+                .Width => (.Height, "height")
+                .Height => (.Fill, "fill")
+                .Fill => (.Whole, "whole")
+            }
+            s.settings.fit_mode = fit
+            s.viewport.fit = fit
+            s.viewport.to_fit()
+            s.notify("Fit: $name")
+        }
+        .FitUpscale => {
+            s.settings.fit_upscale = !s.settings.fit_upscale
+            s.viewport.upscale = s.settings.fit_upscale
+            s.viewport.settle()
+            s.say_switch("Fit upscale", s.settings.fit_upscale)
+        }
+        .Smooth => {
+            s.settings.smooth = !s.settings.smooth
+            s.say_switch("Smooth", s.settings.smooth)
+        }
+        .ZoomLock => {
+            s.settings.zoom_lock = !s.settings.zoom_lock
+            s.say_switch("Zoom lock", s.settings.zoom_lock)
+        }
+        .Checkerboard => {
+            s.settings.checkerboard = !s.settings.checkerboard
+            s.say_switch("Checkerboard", s.settings.checkerboard)
+        }
+        .Mirror => {
+            s.mirror = !s.mirror
+            s.say_switch("Mirror", s.mirror)
+        }
+        .Flip => {
+            s.flip = !s.flip
+            s.say_switch("Flip", s.flip)
+        }
+        .AlwaysOnTop => {
+            s.settings.always_on_top = !s.settings.always_on_top
+            s.effects.push(.AlwaysOnTop(s.settings.always_on_top))
+            s.say_switch("Always on top", s.settings.always_on_top)
+        }
+        .FullScreen => s.effects.push(.FullScreen(!s.window.full_screen))
+        .LeaveFullScreen => if s.window.full_screen { s.effects.push(.FullScreen(false)) }
+        .RotateRight => if is_shown { s.rotate(1) }
+        .RotateLeft => if is_shown { s.rotate(3) }
+        .Info => s.info_shown = !s.info_shown
+        .Details => s.details_shown = !s.details_shown
+        .Trash => if s.has_file() {
+            if !s.settings.trash_confirm { return s.trash() }
+            s.trash_pending = true
+            s.message = "Move ${name_of(s.path)} to the Trash? Enter to confirm, Escape to cancel"
+        }
+        .ConfirmTrash => if was_asked { s.trash() }
+        .Restore => s.restore()
+        .Reveal => if s.has_file() { s.effects.push(.Reveal(s.path.clone())) }
+        .CopyPath => if s.has_file() { s.effects.push(.CopyText(s.path.clone())) }
+        .CopyImage => if is_shown { s.effects.push(.CopyPicture(s.origin())) } else if s.status == .Failed { s.notify("There is no picture to copy") }
+        .Paste => s.effects.push(.ReadClipboard)
+        .Rename => if s.has_file() {
+            s.renaming = true
+            let name = name_of(s.path)
+            s.effects.push(.AskName { name: name.clone(), selected: stem_len(name) })
+        }
+        .Pause | .NextFrame | .Slower | .Faster => s.control_film(action)
+        .NextPage => s.turn_page(true)
+        .PreviousPage => s.turn_page(false)
+        .SaveFrame => if is_shown { s.effects.push(.ChooseTarget { dir: s.dir.clone(), name: s.target_name() }) }
+    }
+}
+
+pub fn State.zoom_step(s: State) -> f64 { 1.0 + s.settings.zoom_step_percent.to_f64() / 100.0 }
+
+priv fn State.say_switch(mut s: State, name: str, on: bool) needs { std.sys.Clock } { s.notify(if on { "$name: on" } else { "$name: off" }) }
+
+/// The name without its extension.
+priv fn stem_len(name: str) -> u64 { if std.bytes.rfind_byte(name, '.') is .Some(dot) && dot > 0 { dot } else { name.len() } }
+
+/// Whether there is a file to do something with. A picture from the clipboard says that it is none.
+priv fn State.has_file(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.status == .Empty { return false }
+    if s.path.is_empty() { s.notify("This picture is not a file") }
+    !s.path.is_empty()
+}
+
+/// Turns what the user sees. A picture that is mirrored turns the other way underneath.
+priv fn State.rotate(mut s: State, quarters: u64) {
+    s.turns = (s.turns + if s.mirror != s.flip { 4 - quarters } else { quarters }) % 4
+    s.reset_viewport(true)
+}
+
+// Going through the folder.
+
+pub fn State.step(mut s: State, forward: bool) needs { World } {
+    s.slide_at = .None
+    let gone = s.refresh()
+    let count = s.folder.len()
+    if count == 0 {
+        if s.slideshow { s.notify("No pictures in this folder") }
+        s.slideshow = false
+        return
+    }
+    let wraps = s.settings.wraps
+    if gone is .Some(old) {
+        // What came after the file is in its place now.
+        let next = if forward { old } else if old > 0 { old - 1 } else if wraps { count - 1 } else { 0 }
+        return s.go(if next < count { next } else if wraps { 0 } else { count - 1 })
+    }
+    let .Some(index) = s.index else { return s.go(if forward { 0 } else { count - 1 }) }
+    if !wraps && index == (if forward { count - 1 } else { 0 }) {
+        s.slideshow = false
+        return s.notify(if forward { "Last picture" } else { "First picture" })
+    }
+    s.go(if forward { (index + 1) % count } else { (index + count - 1) % count })
+}
+
+priv fn State.go_to_end(mut s: State, last: bool) needs { World } {
+    let _ = s.refresh()
+    if s.folder.len() > 0 { s.go(if last { s.folder.len() - 1 } else { 0 }) }
+}
+
+/// Shows any picture but this one.
+priv fn State.go_anywhere(mut s: State) needs { World } {
+    let _ = s.refresh()
+    let count = s.folder.len()
+    if count == 0 { return }
+    s.random = folder.next_random(s.random)
+    let .Some(index) = s.index else { return s.go(s.random % count) }
+    if count > 1 { s.go((index + 1 + s.random % (count - 1)) % count) }
+}
+
+priv fn State.turn_page(mut s: State, forward: bool) needs { World } {
+    if s.status != .Shown || !s.has_file() { return }
+    let pages = if s.shown is .Some(shown) { shown.picture.about.pages } else { 1 }
+    if pages == 1 { return s.notify("Single page") }
+    if s.page == (if forward { pages - 1 } else { 0 }) { return s.notify("Page ${s.page + 1} of $pages") }
+    s.turn_to(if forward { s.page + 1 } else { s.page - 1 })
+}
+
+// Changing files.
+
+/// Whatever the user does next answers the question about the Trash.
+pub fn State.answer_trash(mut s: State) {
+    if !s.trash_pending { return }
+    s.trash_pending = false
+    s.message = ""
+}
+
+/// Which file is at `path`, without following a link.
+priv fn file_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok()?.file_id() }
+
+priv const TRASHED_MAX: u64 = 16
+
+priv fn State.trash(mut s: State) needs { World } {
+    let name = name_of(s.path)
+    let before = file_at(s.path)
+    let to = desk.Desk.trash(s.path) catch { _ => return s.notify("Could not move $name to the Trash") }
+    // Only what is still the same file can be put back.
+    if before is .Some(file) && file_at(to) == before {
+        if s.trashed.len() == TRASHED_MAX { let _ = s.trashed.try_remove(0) }
+        s.trashed.push(Trashed { from: s.path.clone(), to, file })
+    }
+    let wraps = s.settings.wraps
+    let back = s.settings.after_trash == .Previous
+    let .Some(index) = s.index else {
+        s.must_list = true
+        s.step(!back)
+        if s.folder.len() == 0 { s.clear() }
+        return
+    }
+    let _ = s.folder.entries.try_remove(index)
+    s.listed = loader.changed_at(s.dir)
+    let count = s.folder.len()
+    if count == 0 { return s.clear() }
+    s.go(if back { if index > 0 { index - 1 } else if wraps { count - 1 } else { 0 } } else if index < count { index } else if wraps { 0 } else { count - 1 })
+}
+
+/// Puts back what was moved to the Trash last, and shows it.
+priv fn State.restore(mut s: State) needs { World } {
+    let .Some(last) = s.trashed.try_pop() else { return s.notify("Nothing to restore") }
+    let name = name_of(last.from)
+    let problem: str = if file_at(last.to) != .Some(last.file) { "gone" } else {
+        try {
+            desk.Desk.move_new(last.to, last.from)?
+            ""
+        } catch {
+            desk.NotMoved.Exists => "$name exists again: not restored"
+            desk.NotMoved.Missing => "The folder of $name is gone: not restored"
+            desk.NotMoved.Refused => "Could not restore $name"
+        }
+    }
+    if problem == "gone" { return s.notify("$name is no longer in the Trash") }
+    if !problem.is_empty() {
+        // It can work once the cause is gone.
+        s.trashed.push(last)
+        return s.notify(problem)
+    }
+    s.open([last.from])
+    s.notify("Restored $name")
+}
+
+priv const NAME_MAX: u64 = 255
+
+pub fn State.renamed(mut s: State, name: Option<str>) needs { World } {
+    if !s.renaming { return }
+    let old = name_of(s.path)
+    let .Some(new) = name else { return s.stop_asking() }
+    if new == old { return s.stop_asking() }
+    // The question stays open until the name can be used.
+    if new.is_empty() { return s.notify("The name is empty") }
+    if new.len() > NAME_MAX { return s.notify("The name is too long") }
+    if new.contains("/") || new.contains("\0") { return s.notify("A name cannot contain a slash") }
+    if new == "." || new == ".." { return s.notify("A name cannot be . or ..") }
+    let target = std.path.join(s.dir, new)
+    try { desk.Desk.move_new(s.path, target)? } catch {
+        desk.NotMoved.Exists => return s.notify("$new already exists")
+        desk.NotMoved.Missing => return s.notify("$old is no longer there")
+        desk.NotMoved.Refused => return s.notify("Could not rename $old")
+    }
+    if !s.selection.is_empty() {
+        s.selection.retain { selected => selected != old }
+        s.selection.push(new.clone())
+    }
+    s.kept = new.clone()
+    s.path = target
+    s.must_list = true
+    let _ = s.refresh()
+    s.load()
+    s.notify("Renamed $old to $new")
+}
+
+priv fn State.stop_asking(mut s: State) {
+    s.renaming = false
+    s.effects.push(.StopAsking)
+}
+
+// The clipboard and other files.
+
+/// What the window decodes to copy or save what is shown.
+pub fn State.origin(s: State) -> Origin { Origin { path: s.path.clone(), page: if s.film.is_open() { s.film.frame } else { s.page } } }
+
+/// `name.png`, `name frame 3.png` or `name page 2.png`.
+priv fn State.target_name(s: State) -> str {
+    let name = if s.path.is_empty() { CLIPBOARD_NAME } else { name_of(s.path) }
+    let stem = name[..stem_len(name)].clone()
+    let pages = if s.shown is .Some(shown) { shown.picture.about.pages } else { 1 }
+    if s.film.is_open() { "$stem frame ${s.film.frame + 1}.png" } else if pages > 1 { "$stem page ${s.page + 1}.png" } else { "$stem.png" }
+}
+
+priv const PASTED_TEXT_MAX: u64 = 64 * 1024
+
+/// Opens copied files, or files that copied text names. Otherwise shows a copied picture.
+pub fn State.pasted(mut s: State, files: Vec<str>, text: str, has_picture: bool) needs { World } {
+    if !files.is_empty() { return s.open(files) }
+    if text.len() <= PASTED_TEXT_MAX && files_in(text) is .Some(named) { return s.open(named) }
+    if has_picture { s.show_clipboard() } else { s.notify("The clipboard holds no picture") }
+}
+
+/// The files that `text` names, if that is all it does: each line is a path or a file URL of something that exists.
+priv fn files_in(text: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let path = if line.starts_with("file://") { path_of_url(line)? } else { line }
+        if !path.starts_with("/") || !(std.sys.Fs.exists(path) ?? false) { return .None }
+        files.push(path)
+    }
+    if files.is_empty() { .None } else { .Some(files) }
+}
+
+/// The path in a URL of a local file.
+priv fn path_of_url(url: str) -> Option<str> {
+    let rest = url["file://".len()..].clone()
+    if rest.starts_with("localhost/") { rest = rest["localhost".len()..].clone() }
+    if !rest.starts_with("/") { return .None }
+    let bytes = (try std.enc.percent_decode_bytes(rest)).ok()?
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+// Animations.
+
+priv fn State.control_film(mut s: State, action: actions.Action) needs { World } {
+    if s.status != .Shown { return }
+    if !s.film.is_open() { return s.notify("Not an animation") }
+    match action {
+        .Pause => {
+            s.film.toggle(std.sys.Clock.now(), s.speed)
+            s.notify(if s.film.playing { "Playing" } else { "Paused" })
+        }
+        .NextFrame => s.film.step()
+        _ => {
+            s.speed = if action == .Faster { std.num.min(s.speed + film.SPEED_STEP, film.SPEED_MAX) } else { std.num.max(s.speed - film.SPEED_STEP, film.SPEED_MIN) }
+            s.notify("Speed ${s.speed}%")
+        }
+    }
+    let _ = s.film.tick(std.sys.Clock.now(), s.speed)
+}

@@ -1,0 +1,92 @@
+/// What a file says about how a picture was taken, as text.
+namespace details
+
+/// What the camera and other programs noted. Text is empty if it is not there.
+pub struct Fields {
+    make: str = ""
+    model: str = ""
+    lens: str = ""
+    /// As EXIF writes it: `2024:05:01 12:34:56`.
+    date: str = ""
+    software: str = ""
+    profile: str = ""
+    exposure: Option<f64> = .None
+    aperture: Option<f64> = .None
+    focal_length: Option<f64> = .None
+    iso: Option<u64> = .None
+    flash: Option<u64> = .None
+    width: Option<u64> = .None
+    height: Option<u64> = .None
+    orientation: Option<u64> = .None
+    color_space: Option<u64> = .None
+    latitude: Option<f64> = .None
+    longitude: Option<f64> = .None
+}
+
+priv const TEXT_MAX: u64 = 64
+
+/// Text from a file, for a panel that has one line for each: short, and without control characters.
+priv fn clean(text: str) -> str {
+    let line = ""
+    for c in text.trim().chars() {
+        if line.len() >= TEXT_MAX { break }
+        line.push(if c < 0x20 || c >= 0x7F && c < 0xA0 { "?" } else { std.text.from_scalar(c) })
+    }
+    line
+}
+
+/// One line for each thing that is there.
+pub fn text(f: Fields) -> str {
+    let lines: Vec<str> = []
+    let make = clean(f.make)
+    let model = clean(f.model)
+    // Most cameras repeat the make in the model.
+    let camera = if std.text.ascii_lower_str(model.clone()).starts_with(std.text.ascii_lower_str(make.clone())) { model } else { "$make $model".trim() }
+    if !camera.is_empty() { lines.push("Camera: $camera") }
+    if !f.lens.is_empty() { lines.push("Lens: ${clean(f.lens)}") }
+    if !f.date.is_empty() { lines.push("Taken: ${date(clean(f.date))}") }
+    if f.exposure is .Some(seconds) && seconds > 0.0 {
+        lines.push(if seconds >= 1.0 { "Exposure: ${fixed(seconds, 1)} s" } else { "Exposure: 1/${fixed(1.0 / seconds, 0)} s" })
+    }
+    if f.aperture is .Some(number) { lines.push("Aperture: f/${fixed(number, 1)}") }
+    if f.iso is .Some(iso) { lines.push("ISO: $iso") }
+    if f.focal_length is .Some(length) { lines.push("Focal length: ${fixed(length, 1)} mm") }
+    if f.flash is .Some(flash) { lines.push(if flash & 1 == 1 { "Flash: fired" } else { "Flash: did not fire" }) }
+    if f.width is .Some(width) && f.height is .Some(height) { lines.push("Pixels: $width × $height") }
+    if f.orientation is .Some(value) && value >= 1 && value <= 8 { lines.push("Orientation: ${ORIENTATIONS[value - 1]}") }
+    if f.latitude is .Some(latitude) && f.longitude is .Some(longitude) && latitude.abs() <= 90.0 && longitude.abs() <= 180.0 {
+        lines.push("GPS: ${fixed(latitude, 6)}, ${fixed(longitude, 6)}")
+    }
+    if !f.software.is_empty() { lines.push("Software: ${clean(f.software)}") }
+    if f.color_space is .Some(space) {
+        lines.push("Color space: " .concat(match space { 1 => "sRGB", 2 => "Adobe RGB", 0xFFFF => "uncalibrated", _ => "other" }))
+    }
+    if !f.profile.is_empty() { lines.push("Profile: ${clean(f.profile)}") }
+    if lines.is_empty() { "No EXIF data" } else { std.text.join(lines, "\n") }
+}
+
+priv const ORIENTATIONS: [str; 8] = ["normal", "mirrored", "rotated 180°", "flipped", "mirrored, turned", "turned 90°", "flipped, turned", "turned 270°"]
+
+priv fn fixed(value: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(value, decimals) }
+
+/// `2024-05-01 12:34:56`.
+priv fn date(text: str) -> str {
+    if text.len() < 10 || text.byte(4) != ':' || text.byte(7) != ':' { return text.clone() }
+    "${text[..4]}-${text[5..7]}-${text[8..]}"
+}
+
+/// The line below the info line: `JPEG · 3.2 MB · 2026-12-24 08:59`.
+pub fn file_line(format: str, bytes: u64, changed: i64) -> str needs { std.sys.Clock } {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let size = bytes.to_f64()
+    let unit: u64 = 0
+    while size >= 1024.0 && unit < 4 {
+        size /= 1024.0
+        unit += 1
+    }
+    let line = "$format · ${fixed(size, 1)} ${units[unit]}"
+    let .Some(local) = (try std.time.local(std.time.Timestamp { ns: changed })).ok() else { return line }
+    // `2026-12-24T08:59:31`
+    let at = "$local"
+    "$line · ${at[..10]} ${at[11..16]}"
+}

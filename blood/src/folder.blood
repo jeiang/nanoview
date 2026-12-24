@@ -27,9 +27,30 @@ pub fn is_picture_name(name: str) -> bool {
 /// What follows the last dot, or nothing.
 pub fn extension_of(name: str) -> str { if std.bytes.rfind_byte(name, '.') is .Some(dot) { name[dot + 1..].clone() } else { "" } }
 
+/// Lists the pictures of `dir`, and the file called `kept` whatever its extension: the user chose it.
+pub fn list(dir: str, order: Order, kept: str) -> Folder needs { std.sys.Fs, desk.Desk } fails { std.sys.IoError } {
+    let f = Folder {}
+    for entry in std.sys.Fs.list(dir)? {
+        if (entry.kind is .File || entry.kind is .Symlink) && (is_picture_name(entry.name) || entry.name == kept) { f.entries.push(Entry { name: entry.name.clone() }) }
+    }
+    if order.key != .Name && order.key != .Kind { for entry in mut f.entries { entry.value = value_of(std.path.join(dir, entry.name), order.key) } }
+    f.sort(order)
+    f
+}
+
+priv fn value_of(path: str, key: Key) -> i64 needs { std.sys.Fs, desk.Desk } {
+    match key {
+        .Created => return desk.Desk.dates(path).created
+        .Added => return desk.Desk.dates(path).added
+        _ => {}
+    }
+    let .Some(stat) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() else { return 0 }
+    if key == .Size { stat.len.to_i64() } else { stat.modified.ns }
+}
+
 pub fn Folder.len(f: Folder) -> u64 { f.entries.len() }
 
-pub fn Folder.name(f: Folder, index: u64) -> view str { f.entries[index].name }
+pub fn Folder.name(f: Folder, index: u64) -> str { f.entries[index].name.clone() }
 
 pub fn Folder.find(f: Folder, name: str) -> Option<u64> { f.entries.find_index { entry => entry.name == name } }
 

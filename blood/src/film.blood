@@ -1,0 +1,129 @@
+/// An animation on screen: which of its frames is shown, and when the next one is. Times are nanoseconds of the monotonic
+/// clock.
+namespace film
+
+/// One surface is on screen, one was a moment ago and may still be read, and the next frame goes into the third.
+pub const SURFACES: u64 = 3
+/// Larger ones would take too much memory, so their first frame stands still.
+pub const PIXELS_MAX: u64 = 16 * 1024 * 1024
+pub const SPEED_MIN: u64 = 25
+pub const SPEED_MAX: u64 = 400
+pub const SPEED_STEP: u64 = 25
+
+pub linear struct Film {
+    /// Tells the frames of this one from those of others. 0 if there is no film.
+    ticket: u64
+    /// Empty until the file has been opened.
+    surfaces: Vec<loader.Surface>
+    /// How long each frame stays, in milliseconds.
+    delays: Vec<u64>
+    /// How often it is to play, or 0 for ever.
+    loops: u64
+    playing: bool
+    /// It played as often as it should, and the last frame stays.
+    finished: bool
+    frame: u64
+    /// The surface that has it.
+    priv front: u64
+    priv plays: u64
+    /// The next frame is to be shown as soon as it is there.
+    priv hurried: bool
+    priv asked: bool
+    priv ready: bool
+    priv due: u64
+}
+
+pub fn Film.new() -> Film {
+    Film { ticket: 0, surfaces: Vec.new_linear<loader.Surface>(), delays: [], loops: 0, playing: false, finished: false, frame: 0, front: 0, plays: 0, hurried: false, asked: false, ready: false, due: 0 }
+}
+
+pub fn Film.close(move f: Film) needs { loader.Surfaces } {
+    let Film { surfaces, .. } = move f
+    surfaces.drain_with { move surface => surface.free() }
+}
+
+/// Ends the film, and waits for the one with this ticket.
+pub fn Film.reset(mut f: Film, ticket: u64) needs { loader.Surfaces } {
+    let next = Film.new()
+    next.ticket = ticket
+    std.mem.replace(mut f, move next).close()
+}
+
+/// The file is open, and its first frame is in the first surface.
+pub fn Film.start(mut f: Film, move surfaces: Vec<loader.Surface>, delays: Vec<u64>, loops: u64, now: u64, speed: u64) needs { loader.Surfaces } {
+    f.reset(f.ticket)
+    std.mem.replace(mut f.surfaces, move surfaces).drain_with { move surface => surface.free() }
+    f.delays = delays.clone()
+    f.loops = loops
+    f.playing = true
+    f.due = now + f.stay(speed)
+}
+
+pub fn Film.is_open(f: Film) -> bool { !f.delays.is_empty() }
+
+/// The surface with the shown frame.
+pub fn Film.surface(f: Film) -> Option<u64> { if f.is_open() { .Some(f.surfaces[f.front].raw()) } else { .None } }
+
+/// How long the shown frame stays. Browsers show a frame for 100 ms if it asks for less than 20, and files rely on it.
+priv fn Film.stay(f: Film, speed: u64) -> u64 {
+    let asked = f.delays[f.frame]
+    (if asked < 20 { 100 } else { asked }) * 100_000_000 / speed
+}
+
+/// The frame to decode next, and the surface it goes into. It is decoded early, also while the film is paused.
+pub fn Film.next(mut f: Film) -> Option<(u64, u64)> {
+    if !f.is_open() || f.asked || f.ready { return .None }
+    f.asked = true
+    .Some(((f.frame + 1) % f.delays.len(), f.surfaces[(f.front + 1) % SURFACES].raw()))
+}
+
+/// The frame of `next` is in its surface.
+pub fn Film.arrived(mut f: Film) {
+    f.asked = false
+    f.ready = true
+}
+
+/// Shows the next frame if its time has come. Answers whether it did.
+pub fn Film.tick(mut f: Film, now: u64, speed: u64) -> bool {
+    if !f.hurried && (!f.playing || now < f.due) { return false }
+    let is_last = f.frame + 1 == f.delays.len()
+    if is_last && !f.hurried && f.loops != 0 && f.plays + 1 >= f.loops {
+        f.playing = false
+        f.finished = true
+        return false
+    }
+    if !f.ready { return false }
+    f.ready = false
+    f.hurried = false
+    f.front = (f.front + 1) % SURFACES
+    f.frame = (f.frame + 1) % f.delays.len()
+    if is_last { f.plays += 1 }
+    let stay = f.stay(speed)
+    // A little late, it catches up. After a longer stop it goes on from now.
+    f.due = if now < f.due + stay { f.due + stay } else { now + stay }
+    true
+}
+
+/// When `tick` has something to do, if nothing else happens.
+pub fn Film.wake(f: Film) -> Option<u64> { if f.playing && f.ready { .Some(f.due) } else { .None } }
+
+/// Pauses or goes on. A finished film starts over.
+pub fn Film.toggle(mut f: Film, now: u64, speed: u64) {
+    f.playing = !f.playing
+    if !f.playing { return }
+    f.due = now + f.stay(speed)
+    if f.finished {
+        f.finished = false
+        f.plays = 0
+        f.hurried = true
+    }
+}
+
+/// Pauses, and shows the next frame.
+pub fn Film.step(mut f: Film) {
+    f.playing = false
+    f.finished = false
+    f.hurried = true
+}
+
+pub fn Film.count(f: Film) -> u64 { f.delays.len() }

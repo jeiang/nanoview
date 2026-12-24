@@ -1,0 +1,141 @@
+/// What the window shows for a state, as plain values: a test reads them, and the window sets its layers and menus to them.
+namespace app
+
+pub const CLIPBOARD_NAME: str = "Clipboard"
+priv const HINT: str = "Drop an image, or press ⌘O"
+
+/// The picture on screen, in points from the top left corner.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    surface: u64
+    /// Where the turned picture is.
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    /// Quarter turns to the right. The picture is mirrored after that.
+    turns: u64
+    mirror: bool
+    flip: bool
+    /// Pixels are to be seen as squares.
+    sharp: bool
+    /// The side of a square of the checkerboard behind it, or 0 for none.
+    checker: f64
+}
+
+@derive(Eq, Show)
+pub struct Scene {
+    title: str
+    /// `.None` is the color that windows have.
+    background: Option<settings.Color>
+    picture: Option<Placement>
+    /// In the middle of a window without a picture.
+    hint: str
+    message: str
+    info: Vec<str>
+    details: Vec<str>
+}
+
+pub fn State.scene(s: State) -> Scene needs { std.sys.Clock } {
+    let is_shown = s.status == .Shown || s.status == .Loading && s.shown.is_some()
+    Scene {
+        title: s.title(), background: s.settings.background
+        picture: if is_shown { s.placement() } else { .None }
+        hint: if s.status == .Empty { HINT } else if s.status == .Failed { "Cannot show ${s.name()}" } else { "" }
+        message: s.message.clone()
+        info: if is_shown && s.info_shown { s.info() } else { [] }
+        details: if is_shown && s.details_shown && s.shown is .Some(shown) {
+            if shown.picture.about.details.is_empty() { ["No EXIF data"] } else { shown.picture.about.details.split("\n") }
+        } else { [] }
+    }
+}
+
+priv const CHECKER_MIN: f64 = 16.0
+/// The checkerboard is a picture of this many squares each way.
+pub const CHECKER_COUNT: u64 = 64
+
+priv fn State.placement(s: State) -> Option<Placement> {
+    let .Some(shown) = s.shown else { return .None }
+    let v = s.viewport
+    let width = v.width * v.scale
+    let height = v.height * v.scale
+    let seen = width.min(v.view_width).max(height.min(v.view_height))
+    .Some(Placement {
+        surface: s.film.surface() ?? shown.picture.raw(), x: v.x, y: v.y, width, height, turns: s.turns, mirror: s.mirror, flip: s.flip
+        sharp: !s.settings.smooth && v.percent() > 100
+        checker: if s.settings.checkerboard { CHECKER_MIN.max(seen / CHECKER_COUNT.to_f64()) } else { 0.0 }
+    })
+}
+
+/// The file's name, or what stands for one.
+pub fn State.name(s: State) -> str { if s.path.is_empty() { CLIPBOARD_NAME } else { name_of(s.path) } }
+
+priv fn State.place_in_folder(s: State) -> Option<str> {
+    let .Some(index) = s.index else { return .None }
+    .Some("${index + 1}/${s.folder.len()}")
+}
+
+/// `1200×800 · 50%`.
+priv fn State.size_text(s: State) -> str { "${s.viewport.width.to_u64()}×${s.viewport.height.to_u64()} · ${s.viewport.percent()}%" }
+
+priv fn State.title(s: State) -> str {
+    if s.status == .Empty || s.settings.title == .None { return "nanoview" }
+    let title = s.name()
+    if s.settings.title != .Name && s.place_in_folder() is .Some(place) { title.push(" ($place)") }
+    if s.settings.title == .Full && s.status == .Shown { title.push(" · ${s.size_text()}") }
+    title
+}
+
+/// Two lines about the picture and its file.
+priv fn State.info(s: State) -> Vec<str> needs { std.sys.Clock } {
+    let .Some(shown) = s.shown else { return [] }
+    let about = shown.picture.about.clone()
+    let line = "${s.name()} · ${s.size_text()}"
+    if s.place_in_folder() is .Some(place) { line.push(" · $place") }
+    if about.pages > 1 { line.push(" · page ${shown.key.page + 1}/${about.pages}") }
+    if s.film.is_open() {
+        line.push(" · frame ${s.film.frame + 1}/${s.film.count()}")
+        if !s.film.playing && !s.film.finished { line.push(", paused") }
+    }
+    [line, details.file_line(about.format, about.bytes, about.changed)]
+}
+
+// Menus.
+
+/// Whether a command does something now. Menus show only these.
+pub fn State.can(s: State, info: actions.Info) -> bool {
+    let has_pages = s.shown is .Some(shown) && shown.picture.about.pages > 1
+    match info.action {
+        .ConfirmTrash => return s.trash_pending
+        .LeaveFullScreen => return s.window.full_screen
+        .Restore => return !s.trashed.is_empty()
+        .Pause | .NextFrame | .Slower | .Faster => return s.status == .Shown && s.film.is_open()
+        .NextPage | .PreviousPage => return s.status == .Shown && has_pages
+        _ => {}
+    }
+    match info.needs {
+        .Nothing => true
+        .Picture => s.status == .Shown
+        .File => s.status != .Empty && !s.path.is_empty()
+        .Folder => s.status != .Empty && s.folder.len() > 1
+    }
+}
+
+/// Whether what a command switches is on. `.None` if it is no switch.
+pub fn State.checked(s: State, action: actions.Action) -> Option<bool> {
+    match action {
+        .FitUpscale => .Some(s.settings.fit_upscale)
+        .Smooth => .Some(s.settings.smooth)
+        .ZoomLock => .Some(s.settings.zoom_lock)
+        .Checkerboard => .Some(s.settings.checkerboard)
+        .AlwaysOnTop => .Some(s.settings.always_on_top)
+        .Mirror => .Some(s.mirror)
+        .Flip => .Some(s.flip)
+        .Slideshow => .Some(s.slideshow)
+        .Info => .Some(s.info_shown)
+        .Details => .Some(s.details_shown)
+        .Pause => .Some(s.film.is_open() && !s.film.playing)
+        .FullScreen => .Some(s.window.full_screen)
+        _ => .None
+    }
+}

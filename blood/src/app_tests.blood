@@ -1,0 +1,653 @@
+/// The whole viewer but its window: files are in memory, the clock stands still, and surfaces only count.
+namespace app
+
+/// Renames in the files of the test. The Trash is `/Trash`, and it takes nothing from `/locked`.
+pub layer desk.Desk.InFiles: desk.Desk needs { std.sys.Fs } {
+    fn trash(path: str) -> str fails { desk.NotMoved } {
+        let to = "/Trash/${name_of(path)}"
+        if path.starts_with("/locked") { fail desk.NotMoved.Refused }
+        std.sys.Fs.rename(path, to) catch { _ => fail desk.NotMoved.Missing }
+        to
+    }
+    fn move_new(from: str, to: str) fails { desk.NotMoved } {
+        if std.sys.Fs.exists(to) ?? false { fail desk.NotMoved.Exists }
+        std.sys.Fs.rename(from, to) catch { _ => fail desk.NotMoved.Missing }
+    }
+    fn dates(path: str) -> desk.Dates { desk.Dates {} }
+}
+
+pub bundle Test = { World, loader.Bank, std.sys.Clock.TestControl }
+
+/// What a file of a test is, by its name.
+priv fn about(origin: Origin) -> Option<loader.About> needs { std.sys.Fs } {
+    let name = name_of(origin.path)
+    if !origin.path.is_empty() && !has(origin.path) || name.contains("broken") { return .None }
+    let a = loader.About { size: loader.Size { width: 0, height: 0 }, full: loader.Size { width: 4000, height: 3000 }, format: "JPEG", bytes: 3_355_443 }
+    if name.contains("small") { a.full = loader.Size { width: 40, height: 30 } }
+    if name.contains("tall") { a.full = loader.Size { width: 1000, height: 4000 } }
+    if name.contains("film") { a.full = loader.Size { width: 60, height: 40 } }
+    if name.contains("huge") { a.full = loader.Size { width: 60_000, height: 4000 } }
+    if name.contains("film") { a.frames = 3 }
+    if name.contains("pages") {
+        a.pages = 3
+        a.full.width = 1000 * (origin.page + 1)
+    }
+    .Some(a)
+}
+
+/// Decodes what `.Decode` asked for.
+priv fn decode(origin: Origin, bounds: loader.Size, whole: bool) -> Option<loader.Picture> needs { std.sys.Fs, loader.Bank } {
+    let .Some(a) = about(origin) else { return .None }
+    if whole && origin.path.contains("huge") { return .None }
+    a.size = if whole { a.full } else { a.full.within(bounds) }
+    a.changed = loader.changed_at(origin.path) ?? 0
+    .Some(loader.Picture.new(loader.Bank.mint(), a))
+}
+
+/// Does what the window does by itself for an effect. Answers whether it is such a one.
+priv fn answer(mut s: State, effect: Effect) -> bool needs { Test } {
+    match effect {
+        .Decode { ticket, origin, bounds, whole, .. } => s.decoded(ticket, decode(origin, bounds, whole))
+        .OpenFilm { ticket, .. } => {
+            let surfaces = Vec.new_linear<loader.Surface>()
+            for _ in 0..film.SURFACES { surfaces.push_linear(loader.Surface.new(loader.Bank.mint())) }
+            s.film_opened(ticket, surfaces, [100, 200, 10], 2)
+        }
+        .DecodeFrame { ticket, .. } => s.frame_arrived(ticket)
+        .CloseFilm => {}
+        _ => return false
+    }
+    true
+}
+
+/// Answers effects until none is left. What remains is what a user would notice.
+priv fn run(mut s: State) -> Vec<Effect> needs { Test } {
+    let noticed: Vec<Effect> = []
+    loop {
+        let effects = std.mem.take(mut s.effects)
+        if effects.is_empty() {
+            if s.wake() != .Some(0) { return noticed }
+            s.handle(.Tick)
+        }
+        for effect in effects { if !answer(mut s, effect) { noticed.push(effect.clone()) } }
+    }
+}
+
+priv fn does(mut s: State, action: actions.Action) -> Vec<Effect> needs { Test } {
+    s.handle(.Perform(action))
+    run(mut s)
+}
+
+priv fn wait(mut s: State, milliseconds: i64) needs { Test } {
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: milliseconds * 1_000_000 })
+    s.handle(.Tick)
+    let _ = run(mut s)
+}
+
+priv fn add(paths: [str]) needs { std.sys.Fs } {
+    for path in paths {
+        std.sys.Fs.make_dir_all(parent_of(path)) ?? ()
+        std.sys.Fs.write(path, [1]) ?? ()
+        touch(parent_of(path))
+    }
+}
+
+priv fn has(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn remove(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+    touch(parent_of(path))
+}
+
+/// Files in memory have no dates of their own. This one is a second later than before.
+priv fn touch(path: str) needs { std.sys.Fs } { std.sys.Fs.set_times(path, .Now, .At(std.time.Timestamp { ns: (loader.changed_at(path) ?? 0) + 1_000_000_000 })) ?? () }
+
+/// A window of 800 × 600 on a screen of 1600 × 1000 that shows `path`, with these settings.
+priv fn viewer(options: str, path: str) -> State needs { Test } {
+    std.sys.Fs.make_dir_all("/config") ?? ()
+    std.sys.Fs.make_dir_all("/Trash") ?? ()
+    std.sys.Fs.write("/config/settings.conf", std.bytes.of_str(options)) ?? ()
+    let s = State.new("/config")
+    s.handle(.Resized(Window { width: 800.0, height: 600.0, screen_width: 1600.0, screen_height: 1000.0 }))
+    if !path.is_empty() { s.handle(.Open([path.clone()])) }
+    let _ = run(mut s)
+    s
+}
+
+/// Closes it, and checks that every surface was freed.
+priv fn end(move s: State) needs { Test } {
+    s.close()
+    assert loader.Bank.count() == 0
+}
+
+test "an empty window says what to do, and offers what needs no picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        let s = viewer("", "")
+        assert s.scene() == Scene { title: "nanoview", background: .None, picture: .None, hint: "Drop an image, or press ⌘O", message: "", info: [], details: [] }
+        let offered = ""
+        for info in actions.ALL { if s.can(info) { offered.push(" ${info.name}") } }
+        assert offered == " open full_screen always_on_top paste"
+        for info in actions.ALL { let _ = does(mut s, info.action) }
+        assert s.status == .Empty
+        end(s)
+    }
+}
+
+test "next and previous go through the folder in its order, and start over at the ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/10.jpg", "/p/9.jpg", "/p/a.png", "/p/notes.txt", "/p/.hidden.jpg"])
+        let s = viewer("title = name_position", "/p/9.jpg")
+        assert s.scene().title == "9.jpg (1/3)"
+        let _ = does(mut s, .Next)
+        assert s.scene().title == "10.jpg (2/3)"
+        s.handle(.Press(actions.Shortcut { key: actions.SPACE }))
+        let _ = run(mut s)
+        let _ = does(mut s, .Next)
+        assert s.scene().title == "9.jpg (1/3)"
+        let _ = does(mut s, .Previous)
+        assert s.scene().title == "a.png (3/3)"
+        let _ = does(mut s, .First)
+        assert s.scene().title == "9.jpg (1/3)"
+        let _ = does(mut s, .Last)
+        assert s.scene().title == "a.png (3/3)"
+        for _ in 0..20 {
+            let before = s.path.clone()
+            let _ = does(mut s, .Random)
+            assert s.path != before && s.status == .Shown
+        }
+        end(s)
+    }
+}
+
+test "without wrapping, the ends say so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg"])
+        let s = viewer("loop = false", "/p/1.jpg")
+        let _ = does(mut s, .Previous)
+        assert s.path == "/p/1.jpg" && s.scene().message == "First picture"
+        let _ = does(mut s, .Next)
+        let _ = does(mut s, .Next)
+        assert s.path == "/p/2.jpg" && s.scene().message == "Last picture"
+        wait(mut s, 4001)
+        assert s.scene().message == ""
+        end(s)
+    }
+}
+
+test "a neighbor is on screen at once, and only it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        s.handle(.Perform(.Next))
+        assert s.status == .Shown && s.shown is .Some(shown) && shown.key.path == "/p/2.jpg"
+        // Only the picture on screen cannot be taken by the system.
+        assert loader.Bank.held() == 1 && loader.Bank.count() == 3
+        let _ = run(mut s)
+        end(s)
+    }
+}
+
+test "the old picture stays until the new one is there, and what came in between is meant for the new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/q/1.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        s.handle(.Open(["/q/1.jpg"]))
+        s.handle(.Perform(.RotateRight))
+        s.handle(.Perform(.Mirror))
+        assert s.status == .Loading && s.scene().picture is .Some(p) && p.turns == 0 && !p.mirror
+        let _ = run(mut s)
+        assert s.status == .Shown && s.scene().picture is .Some(p) && p.turns == 1 && p.mirror
+        end(s)
+    }
+}
+
+test "a file that is no picture says so, and does not stop the user" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2-broken.jpg", "/p/3.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        let _ = does(mut s, .Next)
+        assert s.scene().hint == "Cannot show 2-broken.jpg" && s.scene().picture is .None
+        let _ = does(mut s, .CopyImage)
+        assert s.scene().message == "There is no picture to copy"
+        let _ = does(mut s, .Next)
+        assert s.status == .Shown && s.path == "/p/3.jpg"
+        s.handle(.Open(["/nowhere/x.jpg"]))
+        let _ = run(mut s)
+        assert s.scene().hint == "Cannot show x.jpg"
+        end(s)
+    }
+}
+
+test "a file opens whatever its name, and is in the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/a.dat"])
+        let s = viewer("title = name_position", "/p/a.dat")
+        assert s.scene().title == "a.dat (2/2)"
+        end(s)
+    }
+}
+
+test "a folder that changed is read again with the next step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/3.jpg", "/p/5.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        add(["/p/2.jpg"])
+        let _ = does(mut s, .Next)
+        assert s.path == "/p/2.jpg" && s.folder.len() == 4
+        // What follows a file that is gone has its place.
+        remove("/p/2.jpg")
+        let _ = does(mut s, .Next)
+        assert s.path == "/p/3.jpg" && s.folder.len() == 3
+        remove("/p/3.jpg")
+        let _ = does(mut s, .Previous)
+        assert s.path == "/p/1.jpg"
+        end(s)
+    }
+}
+
+test "a folder opens at its first picture, and an empty one says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/2.jpg", "/p/1.jpg", "/empty/notes.txt"])
+        let s = viewer("", "/p")
+        assert s.path == "/p/1.jpg"
+        s.handle(.Open(["/empty"]))
+        let _ = run(mut s)
+        assert s.status == .Empty && s.scene().message == "No pictures in this folder" && s.scene().picture is .None
+        end(s)
+    }
+}
+
+test "files opened together are the whole list, also after a reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg", "/p/4.jpg", "/q/1.jpg"])
+        let s = viewer("", "")
+        s.handle(.Open(["/p/4.jpg", "/p/2.jpg"]))
+        let _ = run(mut s)
+        assert s.path == "/p/4.jpg" && s.folder.len() == 2
+        let _ = does(mut s, .Reload)
+        assert s.folder.len() == 2 && s.status == .Shown
+        s.handle(.Open(["/p/4.jpg", "/q/1.jpg"]))
+        let _ = run(mut s)
+        assert s.path == "/p/4.jpg" && s.folder.len() == 4
+        end(s)
+    }
+}
+
+test "Finder's files get their own window unless there is one for all" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg"])
+        for (options, window) in [("", true), ("single_instance = true", false)] {
+            let s = viewer(options, "")
+            s.handle(.Deliver(["/p/1.jpg"]))
+            let _ = run(mut s)
+            s.handle(.Deliver(["/p/2.jpg"]))
+            assert run(mut s) == (if window { [Effect.OpenWindow(["/p/2.jpg"])] } else { [] })
+            assert s.path == (if window { "/p/1.jpg" } else { "/p/2.jpg" })
+            end(s)
+        }
+    }
+}
+
+test "a step in a folder of one, and opening what is shown, change nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        let before = s.scene()
+        let _ = does(mut s, .Next)
+        assert s.scene() == before && s.status == .Shown
+        s.handle(.Open(["/p/1.jpg"]))
+        let _ = run(mut s)
+        assert s.scene() == before && s.status == .Shown
+        end(s)
+    }
+}
+
+test "a slideshow steps on time, waits for the user, and stops at the end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg"])
+        let s = viewer("slideshow_seconds = 10\nloop = false", "/p/1.jpg")
+        let _ = does(mut s, .Slideshow)
+        wait(mut s, 9000)
+        assert s.path == "/p/1.jpg"
+        // A step of the user starts the time anew.
+        let _ = does(mut s, .Next)
+        wait(mut s, 9000)
+        assert s.path == "/p/2.jpg"
+        let _ = does(mut s, .Rename)
+        wait(mut s, 60_000)
+        assert s.path == "/p/2.jpg"
+        s.handle(.Rename(.None))
+        wait(mut s, 10_000)
+        assert s.path == "/p/3.jpg" && s.slideshow
+        wait(mut s, 10_000)
+        assert s.path == "/p/3.jpg" && !s.slideshow && s.scene().message == "Last picture"
+        end(s)
+        let back = viewer("slideshow_reverse = true", "/p/1.jpg")
+        let _ = does(mut back, .Slideshow)
+        wait(mut back, 5000)
+        assert back.path == "/p/3.jpg"
+        end(back)
+    }
+}
+
+test "moving to the Trash asks first if it should, and shows what comes next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg", "/locked/1.jpg"])
+        let s = viewer("trash_confirm = true", "/p/1.jpg")
+        let _ = does(mut s, .Trash)
+        assert s.scene().message.starts_with("Move 1.jpg to the Trash?")
+        wait(mut s, 60_000)
+        assert s.trash_pending
+        let _ = does(mut s, .LeaveFullScreen)
+        let _ = does(mut s, .ConfirmTrash)
+        assert s.scene().message == "" && s.path == "/p/1.jpg" && s.folder.len() == 3
+        let _ = does(mut s, .Trash)
+        let _ = does(mut s, .ConfirmTrash)
+        assert s.path == "/p/2.jpg" && s.folder.len() == 2 && has("/Trash/1.jpg")
+        s.handle(.Open(["/locked/1.jpg"]))
+        let _ = run(mut s)
+        let _ = does(mut s, .Trash)
+        let _ = does(mut s, .ConfirmTrash)
+        assert s.path == "/locked/1.jpg" && s.scene().message == "Could not move 1.jpg to the Trash"
+        end(s)
+    }
+}
+
+test "the last picture leaves an empty window, and putting it back shows it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg"])
+        let s = viewer("after_trash = previous\nloop = false", "/p/2.jpg")
+        let _ = does(mut s, .Trash)
+        assert s.path == "/p/1.jpg"
+        let _ = does(mut s, .Trash)
+        assert s.status == .Empty && s.scene().picture is .None
+        let _ = does(mut s, .Restore)
+        assert s.path == "/p/1.jpg" && s.status == .Shown && s.scene().message == "Restored 1.jpg"
+        // Another file with the name keeps its place, and it works once that is gone.
+        add(["/p/2.jpg"])
+        let _ = does(mut s, .Restore)
+        assert s.scene().message == "2.jpg exists again: not restored"
+        remove("/p/2.jpg")
+        let _ = does(mut s, .Restore)
+        assert s.path == "/p/2.jpg"
+        let _ = does(mut s, .Restore)
+        assert s.scene().message == "Nothing to restore"
+        // What has the place of the file in the Trash is not the file.
+        let _ = does(mut s, .Trash)
+        std.sys.Fs.remove("/Trash/2.jpg") ?? ()
+        add(["/Trash/2.jpg"])
+        let _ = does(mut s, .Restore)
+        assert s.scene().message == "2.jpg is no longer in the Trash" && !has("/p/2.jpg")
+        end(s)
+    }
+}
+
+test "a new name moves the file on disk and in the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg", "/p/3.jpg"])
+        let s = viewer("title = name_position", "/p/1.jpg")
+        assert does(mut s, .Rename) == [Effect.AskName { name: "1.jpg", selected: 1 }]
+        for (name, problem) in [("", "The name is empty"), ("a/b", "A name cannot contain a slash"), ("..", "A name cannot be . or .."), ("a".repeat(256), "The name is too long"), ("2.jpg", "2.jpg already exists")] {
+            s.handle(.Rename(.Some(name.clone())))
+            assert run(mut s).is_empty() && s.scene().message == problem && s.renaming
+        }
+        s.handle(.Rename(.Some("4.png")))
+        assert run(mut s) == [Effect.StopAsking]
+        assert s.scene().title == "4.png (3/3)" && s.scene().message == "Renamed 1.jpg to 4.png" && s.status == .Shown
+        assert has("/p/4.png")
+        let _ = does(mut s, .Rename)
+        s.handle(.Rename(.None))
+        assert run(mut s) == [Effect.StopAsking] && !s.renaming
+        end(s)
+    }
+}
+
+test "pasting opens files, or text that names files, or a picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2 ü.jpg", "/p/3.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        assert does(mut s, .Paste) == [Effect.ReadClipboard]
+        let cases: [(Vec<str>, str, bool, str); 5] = [
+            (["/p/3.jpg"], "/p/1.jpg", true, "/p/3.jpg"), ([], "file:///p/2%20%C3%BC.jpg\n/p/3.jpg\n", true, "/p/2 ü.jpg"), ([], " /p/1.jpg ", false, "/p/1.jpg")
+            ([], "Look at /p/3.jpg", false, "/p/1.jpg"), ([], "/p/3.jpg\n/p/4.jpg", false, "/p/1.jpg")
+        ]
+        for (files, text, has_picture, path) in cases {
+            s.handle(.Pasted { files: files.clone(), text: text.clone(), has_picture })
+            let _ = run(mut s)
+            assert s.path == path
+        }
+        assert s.scene().message == "The clipboard holds no picture"
+        s.handle(.Pasted { files: [], text: "a picture of /p/3.jpg", has_picture: true })
+        let _ = run(mut s)
+        assert s.scene().title == "Clipboard" && s.status == .Shown
+        for info in actions.ALL { if info.needs == .File || info.needs == .Folder { assert !s.can(info) } }
+        for action in [actions.Action.Trash, .Rename, .Reveal, .CopyPath] {
+            assert does(mut s, action).is_empty() && s.scene().message == "This picture is not a file"
+        }
+        let _ = does(mut s, .Next)
+        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "", name: "Clipboard.png" }]
+        end(s)
+    }
+}
+
+test "turns and mirrors belong to one picture, and a turn is to the right as the user sees it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg"])
+        let s = viewer("title = full\nwindow_fit = never", "/p/1.jpg")
+        assert s.scene().title == "1.jpg (1/2) · 4000×3000 · 40%"
+        let _ = does(mut s, .RotateRight)
+        assert s.scene().title == "1.jpg (1/2) · 3000×4000 · 30%"
+        let _ = does(mut s, .Mirror)
+        let _ = does(mut s, .RotateRight)
+        assert s.scene().picture is .Some(p) && p.turns == 0 && p.mirror && !p.flip
+        let _ = does(mut s, .Flip)
+        let _ = does(mut s, .RotateLeft)
+        assert s.scene().picture is .Some(p) && p.turns == 3 && p.mirror && p.flip
+        let _ = does(mut s, .Next)
+        assert s.scene().picture is .Some(p) && p.turns == 0 && !p.mirror && !p.flip
+        end(s)
+    }
+}
+
+test "the window takes the shape of the picture, within the limits of the settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/small.jpg", "/p/tall.jpg"])
+        // The screen has 1600 × 1000 points, two pixels each.
+        let cases: [(str, str, f64, f64); 6] = [
+            ("", "/p/1.jpg", 3200.0 / 3.0, 800.0), ("", "/p/tall.jpg", 320.0, 800.0), ("", "/p/small.jpg", 320.0, 240.0)
+            ("window_max_percent = 50", "/p/1.jpg", 2000.0 / 3.0, 500.0), ("window_min_percent = 40", "/p/small.jpg", 640.0, 400.0), ("window_fit = never", "/p/1.jpg", 800.0, 600.0)
+        ]
+        for (options, path, width, height) in cases {
+            let s = viewer(options, path)
+            assert (s.window.width - width).abs() < 0.001 && (s.window.height - height).abs() < 0.001
+            end(s)
+        }
+        let s = viewer("window_fit = first", "/p/1.jpg")
+        assert does(mut s, .Next).is_empty() && s.window.height == 800.0
+        end(s)
+    }
+}
+
+test "zoom lock keeps the scale and the place for the next picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/2.jpg"])
+        let s = viewer("zoom_step_percent = 100", "/p/1.jpg")
+        let _ = does(mut s, .ZoomLock)
+        assert s.scene().message == "Zoom lock: on" && s.checked(.ZoomLock) == .Some(true)
+        s.handle(.Wheel { up: true, x: 0.0, y: 0.0 })
+        s.handle(.Pan { x: -100.0, y: -50.0 })
+        let before = s.viewport
+        let _ = does(mut s, .Next)
+        assert (s.viewport.x - before.x).abs() < 0.001 && (s.viewport.y - before.y).abs() < 0.001 && s.viewport.scale == before.scale
+        let _ = does(mut s, .ZoomLock)
+        let _ = does(mut s, .Next)
+        assert s.viewport.fitted
+        end(s)
+    }
+}
+
+test "zooming in brings all the pixels, once, and says if it cannot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/q/huge.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        assert s.shown is .Some(shown) && shown.picture.about.size.width < 4000
+        let _ = does(mut s, .Actual)
+        assert s.shown is .Some(shown) && shown.picture.about.size.width == 4000 && s.scene().message == ""
+        let _ = does(mut s, .Fit)
+        s.handle(.Perform(.Actual))
+        for effect in s.effects { assert !(effect is .Decode { whole: true, .. }) }
+        s.handle(.Open(["/q/huge.jpg"]))
+        let _ = run(mut s)
+        let _ = does(mut s, .Actual)
+        assert s.scene().message == "Cannot show full resolution" && s.status == .Shown
+        end(s)
+    }
+}
+
+test "the fit goes around its modes, and pixels can be squares" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/tall.jpg"])
+        let s = viewer("window_fit = never", "/p/tall.jpg")
+        let modes: [(str, f64); 4] = [("Fit: width", 2000.0), ("Fit: height", 600.0), ("Fit: fill", 2000.0), ("Fit: whole", 600.0)]
+        for (text, height) in modes {
+            let _ = does(mut s, .FitMode)
+            assert s.scene().message == text && s.scene().picture is .Some(p) && p.height == height
+        }
+        let _ = does(mut s, .Smooth)
+        let _ = does(mut s, .Checkerboard)
+        assert s.scene().picture is .Some(p) && !p.sharp && p.checker == 16.0
+        for _ in 0..30 { let _ = does(mut s, .ZoomIn) }
+        assert s.scene().picture is .Some(p) && p.sharp && s.viewport.percent() == 3200
+        end(s)
+    }
+}
+
+test "an animation shows each frame for its time, and ends when it has played often enough" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/p/film.gif"])
+        let s = viewer("", "/p/film.gif")
+        let _ = does(mut s, .Info)
+        assert s.scene().info[0] == "film.gif · 60×40 · 100% · 2/2 · frame 1/3"
+        // 100, 200, and 100 ms instead of 10. It plays twice.
+        let frames: [(i64, u64); 10] = [(99, 0), (1, 1), (199, 1), (1, 2), (99, 2), (1, 0), (100, 1), (200, 2), (100, 2), (1000, 2)]
+        for (time, frame) in frames {
+            wait(mut s, time)
+            assert s.film.frame == frame
+        }
+        assert s.film.finished && s.wake().is_none()
+        let _ = does(mut s, .Pause)
+        assert s.film.playing && s.film.frame == 0
+        let _ = does(mut s, .NextFrame)
+        let _ = does(mut s, .NextFrame)
+        assert s.scene().info[0] == "film.gif · 60×40 · 100% · 2/2 · frame 3/3, paused"
+        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "/p", name: "film frame 3.png" }]
+        s.handle(.SaveTo("/x.png"))
+        assert run(mut s) == [Effect.Save { origin: Origin { path: "/p/film.gif", page: 2 }, target: "/x.png" }]
+        let _ = does(mut s, .Slower)
+        assert s.scene().message == "Speed 75%"
+        // Away from it and back, it starts over.
+        let _ = does(mut s, .Next)
+        assert !s.film.is_open() && does(mut s, .Pause).is_empty() && s.scene().message == "Not an animation"
+        let _ = does(mut s, .Next)
+        assert s.film.is_open() && s.film.frame == 0 && s.film.playing
+        end(s)
+        let still = viewer("animation = false", "/p/film.gif")
+        assert !still.film.is_open() && still.status == .Shown
+        end(still)
+    }
+}
+
+test "an animation that is too large stands still and says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/huge film.gif"])
+        let s = viewer("", "/p/huge film.gif")
+        assert !s.film.is_open() && s.scene().message == "Too large to animate: showing the first frame"
+        end(s)
+    }
+}
+
+test "pages turn and stop at the ends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/pages.tiff", "/p/1.jpg"])
+        let s = viewer("title = full", "/p/pages.tiff")
+        let _ = does(mut s, .PreviousPage)
+        assert s.scene().message == "Page 1 of 3"
+        let _ = does(mut s, .NextPage)
+        let _ = does(mut s, .NextPage)
+        assert s.scene().message == "Page 3 of 3" && s.scene().title.starts_with("pages.tiff (2/2) · 3000×3000")
+        let _ = does(mut s, .NextPage)
+        assert s.page == 2
+        assert does(mut s, .SaveFrame) == [Effect.ChooseTarget { dir: "/p", name: "pages page 3.png" }]
+        let _ = does(mut s, .Next)
+        let _ = does(mut s, .NextPage)
+        assert s.scene().message == "Single page"
+        end(s)
+    }
+}
+
+test "recent files are kept from one start to the next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        add(["/p/1.jpg", "/q/2.jpg", "/p/broken.jpg"])
+        let s = viewer("", "/p/1.jpg")
+        for path in ["/q", "/p/broken.jpg"] {
+            s.handle(.Open([path.clone()]))
+            let _ = run(mut s)
+        }
+        end(s)
+        let again = viewer("", "")
+        assert again.recent.paths == ["/q", "/p/1.jpg"]
+        again.handle(.OpenRecent(1))
+        let _ = run(mut again)
+        assert again.path == "/p/1.jpg"
+        again.handle(.ClearRecent)
+        let _ = run(mut again)
+        end(again)
+        let off = viewer("recent = false", "/p/1.jpg")
+        assert off.recent.paths.is_empty()
+        end(off)
+    }
+}
+
+test "whatever happens in whatever order, the window comes to rest with what was asked for, and no surface is lost" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs, std.sys.Clock.Test, loader.Surfaces.Counted, desk.Desk.InFiles } {
+        let paths: [str; 9] = ["/p/1.jpg", "/p/2 broken.jpg", "/p/3 film.gif", "/p/4 pages.tiff", "/p/5 small.png", "/p/6 huge.jpg", "/q/1.jpg", "/q/2 film.gif", "/none/1.jpg"]
+        add(paths[..8])
+        let options: [str; 4] = ["", "loop = false\nafter_trash = previous", "zoom_lock = true\nanimation = false", "single_instance = true\nsort = random\ntrash_confirm = true"]
+        let s = viewer(options[t.pick(4)], "")
+        let pending: Vec<Effect> = []
+        for _ in 0..200 {
+            match t.pick(12) {
+                0 => s.handle(.Open([paths[t.pick(9)].clone()]))
+                1 => s.handle(.Deliver([paths[t.pick(9)].clone(), paths[t.pick(9)].clone()]))
+                2 => if t.bool() { add([paths[t.pick(8)].clone()]) } else { remove(paths[t.pick(8)]) }
+                3 => loader.Bank.purge()
+                4 => {
+                    std.sys.Clock.TestControl.advance(std.time.Duration { ns: t.pick(3000).to_i64() * 1_000_000 })
+                    s.handle(.Tick)
+                }
+                5 => s.handle(.Wheel { up: t.bool(), x: t.pick(800).to_f64(), y: t.pick(600).to_f64() })
+                6 => s.handle(.Resized(Window { width: 300.0 + t.pick(900).to_f64(), height: 300.0, screen_width: 1600.0, screen_height: 1000.0, full_screen: t.bool() }))
+                7 => s.handle(if t.bool() { .Rename(.Some("${t.pick(4)} new.jpg")) } else { .Pasted { files: [], text: "", has_picture: t.bool() } })
+                8 | 9 => s.handle(.Perform(actions.ALL[t.pick(41)].action))
+                _ => if !pending.is_empty() && pending.try_remove(t.pick(pending.len())) is .Some(effect) { let _ = answer(mut s, effect) }
+            }
+            for effect in std.mem.take(mut s.effects) { if effect is .Decode { .. } || effect is .OpenFilm { .. } || effect is .DecodeFrame { .. } { pending.push(effect.clone()) } }
+            // The system may take all but the picture on screen and the film.
+            assert loader.Bank.held() <= 1 + film.SURFACES
+            assert s.scene().picture.is_some() || s.status != .Shown
+            assert s.wake() is .Some(at) && at == 0 || s.status != .Loading || !pending.is_empty()
+        }
+        for effect in pending { let _ = answer(mut s, effect) }
+        let _ = run(mut s)
+        // A file that was gone when it was read can be there again.
+        if s.status == .Failed { let _ = does(mut s, .Reload) }
+        match s.status {
+            .Loading => assert false
+            .Shown => assert s.shown is .Some(shown) && shown.key.path == s.path && shown.key.page == s.page
+            .Failed => assert s.shown.is_none() && !(about(Origin { path: s.path.clone() }) is .Some(_))
+            .Empty => assert s.shown.is_none() && s.path.is_empty()
+        }
+        end(s)
+    }
+}

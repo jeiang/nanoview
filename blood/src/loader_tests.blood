@@ -1,0 +1,180 @@
+namespace loader
+
+/// What a test sees of the surfaces, and does to them.
+pub service Bank {
+    /// Makes a surface.
+    fn mint() -> u64;
+    /// How many exist.
+    fn count() -> u64;
+    /// How many of them the system may not take.
+    fn held() -> u64;
+    /// The system takes the pixels of all that are lent.
+    fn purge();
+}
+
+@derive(Copy)
+priv struct Coin { raw: u64, lent: bool = false, gone: bool = false }
+
+priv struct Vault { coins: Vec<Coin>, minted: u64 }
+
+priv fn Vault.at(v: Vault, raw: u64) -> u64 { v.coins.find_index({ coin => coin.raw == raw }) ?? 999_999 }
+
+/// Surfaces that only count. Using one that was freed is out of bounds, and traps.
+pub layer Surfaces.Counted(): Surfaces, Bank {
+    let vault: Shared<Mutex<Vault>> = std.sync.Shared.new_mutex(Vault { coins: [], minted: 0 })
+    fn lend(raw: u64) { std.sync.Shared.with_mutex(vault) { mut v => v.coins[v.at(raw)].lent = true } }
+    fn claim(raw: u64) -> bool {
+        std.sync.Shared.with_mutex(vault) { mut v =>
+            let i = v.at(raw)
+            v.coins[i].lent = false
+            !v.coins[i].gone
+        }
+    }
+    fn free(raw: u64) {
+        std.sync.Shared.with_mutex(vault) { mut v =>
+            let i = v.at(raw)
+            v.coins[i] = v.coins[v.coins.len() - 1]
+            v.coins.truncate(v.coins.len() - 1)
+        }
+    }
+    fn mint() -> u64 {
+        std.sync.Shared.with_mutex(vault) { mut v =>
+            v.minted += 1
+            v.coins.push(Coin { raw: v.minted })
+            v.minted
+        }
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex(vault) { mut v => v.coins.len() } }
+    fn held() -> u64 { std.sync.Shared.with_mutex(vault) { mut v => v.coins.fold(0) { sum, coin => if coin.lent { sum } else { sum + 1 } } } }
+    fn purge() { std.sync.Shared.with_mutex(vault) { mut v => for i in 0..v.coins.len() { if v.coins[i].lent { v.coins[i].gone = true } } } }
+}
+
+/// A picture of 4000 × 3000 pixels, decoded for `bounds`.
+pub fn picture_for(job: Job) -> Picture needs { Bank } {
+    let full = Size { width: 4000, height: 3000 }
+    Picture.new(Bank.mint(), About { size: if job.key.whole { full } else { full.within(job.bounds) }, full })
+}
+
+priv const SCREEN: Size = Size { width: 1000, height: 1000 }
+
+priv fn keys(numbers: [u64]) -> Vec<Key> {
+    let all: Vec<Key> = []
+    for n in numbers { all.push(Key { path: "/$n" }) }
+    all
+}
+
+test "a picture is reduced to fit, and never enlarged" {
+    let sizes: [(Size, Size, Size); 5] = [
+        (Size { width: 2000, height: 1000 }, Size { width: 400, height: 400 }, Size { width: 400, height: 200 })
+        (Size { width: 1000, height: 2000 }, Size { width: 400, height: 400 }, Size { width: 200, height: 400 })
+        (Size { width: 20, height: 10 }, Size { width: 400, height: 400 }, Size { width: 20, height: 10 })
+        (Size { width: 1, height: 64_000_000 }, Size { width: 20, height: 20 }, Size { width: 1, height: 20 })
+        (Size { width: 401, height: 400 }, Size { width: 400, height: 400 }, Size { width: 400, height: 399 })
+    ]
+    for (full, bounds, fitted) in sizes { assert full.within(bounds) == fitted }
+}
+
+test "the shown picture comes first, then its neighbors one by one, and a step finds the next one there" {
+    provide { Surfaces.Counted } {
+        let l = Loader.new()
+        l.want(keys([5, 6, 4, 7]), 1, SCREEN)
+        let .Some(first) = l.next() else { assert false; l.close(); return }
+        assert first.key.path == "/5" && first.urgent && l.next().is_none()
+        l.finish(first.ticket, .Some(picture_for(first)))
+        let order = ""
+        while l.next() is .Some(job) {
+            assert !job.urgent && l.next().is_none()
+            order.push(job.key.path)
+            l.finish(job.ticket, .Some(picture_for(job)))
+        }
+        assert order == "/6/4/7" && Bank.count() == 4 && Bank.held() == 0
+        // One step on: the picture at the far end goes.
+        l.want(keys([6, 7, 5]), 1, SCREEN)
+        assert l.next().is_none() && Bank.count() == 3
+        let taken = l.take(Key { path: "/6" })
+        assert taken.is_some() && Bank.held() == 1
+        if move taken is .Some(picture) { l.give(Key { path: "/6" }, picture) }
+        l.close()
+        assert Bank.count() == 0
+    }
+}
+
+test "a picture that the system took is decoded again" {
+    provide { Surfaces.Counted } {
+        let l = Loader.new()
+        l.want(keys([1]), 1, SCREEN)
+        if l.next() is .Some(job) { l.finish(job.ticket, .Some(picture_for(job))) }
+        Bank.purge()
+        let taken = l.take(Key { path: "/1" })
+        assert taken.is_none() && Bank.count() == 0
+        if move taken is .Some(picture) { picture.free() }
+        assert l.next() is .Some(job) && job.key.path == "/1"
+        l.close()
+    }
+}
+
+test "a larger screen decodes again, and a smaller one keeps what is there" {
+    provide { Surfaces.Counted } {
+        let l = Loader.new()
+        l.want(keys([1]), 1, SCREEN)
+        if l.next() is .Some(job) { l.finish(job.ticket, .Some(picture_for(job))) }
+        l.want(keys([1]), 1, Size { width: 500, height: 500 })
+        assert l.next().is_none() && Bank.count() == 1
+        l.want(keys([1]), 1, Size { width: 2000, height: 2000 })
+        assert Bank.count() == 0 && l.next().is_some()
+        l.close()
+    }
+}
+
+test "in any order of events no surface is lost, and in the end everything wanted is there" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { Surfaces.Counted } {
+        let l = Loader.new()
+        let running: Vec<Job> = []
+        let wants: Vec<Key> = []
+        let screen = SCREEN
+        for _ in 0..200 {
+            match t.pick(8) {
+                0 | 1 => {
+                    let first = t.pick(6)
+                    wants = keys([first, first + 1, first + 2, first + 3])
+                    if t.bool() { wants[0].whole = true }
+                    l.want(wants.clone(), 1, screen)
+                }
+                2 => {
+                    screen = Size { width: 200 + t.pick(3) * 900, height: 1000 }
+                    l.want(wants.clone(), 1, screen)
+                }
+                3 => Bank.purge()
+                4 => if !wants.is_empty() {
+                    let key = wants[t.pick(wants.len())].clone()
+                    if l.take(key) is .Some(picture) { l.give(key, picture) }
+                }
+                _ => {
+                    while l.next() is .Some(job) { running.push(job) }
+                    assert running.len() <= 2
+                    if !running.is_empty() && running.try_remove(t.pick(running.len())) is .Some(job) {
+                        l.finish(job.ticket, if t.pick(5) == 0 { .None } else { .Some(picture_for(job)) })
+                    }
+                }
+            }
+            // Nothing is on screen here, so the system may take every picture there is.
+            assert Bank.held() == 0 && Bank.count() <= 4
+        }
+        // The first round finds out which pictures the system took, and the second one has them all again.
+        for round in 0..2 {
+            while l.next() is .Some(job) { running.push(job) }
+            while running.try_pop() is .Some(job) {
+                l.finish(job.ticket, .Some(picture_for(job)))
+                while l.next() is .Some(more) { running.push(more) }
+            }
+            for key in wants {
+                let taken = l.take(key)
+                assert taken.is_some() || l.has_failed(key) || round == 0
+                if move taken is .Some(picture) { l.give(key, picture) }
+            }
+        }
+        l.close()
+        assert Bank.count() == 0
+    }
+}
