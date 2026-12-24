@@ -238,6 +238,8 @@ pub fn Window.build(w: Window, options: settings.Settings) -> Id needs { Mac, st
     Cocoa.add_subview(view, stage)
     let checkers = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
     Cocoa.set_masks_to_bounds(checkers, true)
+    // The root's flip does not reach the layer of the squares.
+    Cocoa.set_geometry_flipped(checkers, true)
     Cocoa.add_sublayer(root, checkers)
     let picture = Cocoa.init(Cocoa.alloc(Cocoa.ca_layer()))
     // The surface is often larger than it is shown.
