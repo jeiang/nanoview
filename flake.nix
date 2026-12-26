@@ -76,7 +76,9 @@
               pkgs.cctools
               pkgs.darwin.autoSignDarwinBinariesHook
             ]
-            ++ lib.optionals (!isDarwin) [ pkgs.makeWrapper ];
+            # GTK's file dialog aborts without the settings schemas this hook puts on XDG_DATA_DIRS.
+            ++ lib.optionals (!isDarwin) [ pkgs.wrapGAppsHook3 ];
+            buildInputs = lib.optionals (!isDarwin) [ pkgs.gtk3 ];
             dontConfigure = true;
             dontInstall = true;
             buildPhase = ''
@@ -90,7 +92,13 @@
                 export NIX_CFLAGS_COMPILE="-isystem $sdk/usr/include -iframework $sdk/System/Library/Frameworks"
               ''}
               zig build ${lib.optionalString isDarwin "app"} install \
-                -Doptimize=ReleaseSafe --prefix "$out" ${lib.optionalString isDarwin ''--search-prefix "$sdk/usr"''}
+                -Doptimize=ReleaseSafe --prefix "$out" ${
+                  if isDarwin then
+                    ''--search-prefix "$sdk/usr"''
+                  else
+                    # The sandbox has no system C library for Zig to detect, and it would fall back to musl.
+                    "-Dtarget=${pkgs.stdenv.hostPlatform.parsed.cpu.name}-linux-gnu -Ddynamic-linker=${pkgs.stdenv.cc.bintools.dynamicLinker}"
+                }
               # Debug info names Zig's std directory; it is not needed at run time.
               remove-references-to -t ${zig} "$out/bin/nanoview"
               ${lib.optionalString isDarwin ''
@@ -106,15 +114,15 @@
                 done
               ''}
             '';
-            postFixup = lib.optionalString (!isDarwin) ''
+            preFixup = lib.optionalString (!isDarwin) ''
               # nanoui loads GTK and OpenGL with dlopen at run time.
-              wrapProgram "$out/bin/nanoview" --prefix LD_LIBRARY_PATH : ${
+              gappsWrapperArgs+=(--prefix LD_LIBRARY_PATH : ${
                 lib.makeLibraryPath [
                   pkgs.gtk3
                   pkgs.gdk-pixbuf
                   pkgs.libGL
                 ]
-              }
+              })
             '';
             meta = {
               description = "A small qView-style image viewer";

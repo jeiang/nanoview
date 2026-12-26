@@ -60,6 +60,7 @@ section that matches its tag.
 
 - A file that cannot be moved to the Trash now says so in the window.
 - After a rotation the window no longer shows the old frame, cut off, until the next click.
+- The Nix package for Linux starts on NixOS, and its open dialog works there.
 
 ## [0.2.0] - 2026-11-10
 
