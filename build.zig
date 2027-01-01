@@ -111,6 +111,23 @@ fn add_icon_step(b: *std.Build) void {
     }
 }
 
+fn add_lint_step(b: *std.Build) void {
+    const paths = [_][]const u8{ "build.zig", "src" };
+    const lint = b.addExecutable(.{ .name = "lint", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/lint.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    const lint_run = b.addRunArtifact(lint);
+    lint_run.addArgs(&paths);
+    lint_run.setCwd(b.path("."));
+    lint_run.has_side_effects = true;
+    const fmt = b.addFmt(.{ .paths = b.pathList(&paths), .check = true });
+    const step = b.step("lint", "Check formatting and TigerStyle's mechanical rules");
+    step.dependOn(&fmt.step);
+    step.dependOn(&lint_run.step);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -167,4 +184,6 @@ pub fn build(b: *std.Build) void {
     });
     add_decoders(b, tests.root_module);
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(tests).step);
+
+    add_lint_step(b);
 }
